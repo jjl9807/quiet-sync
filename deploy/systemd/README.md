@@ -1,6 +1,6 @@
 # Run quiet-sync with systemd
 
-For a new installation, run these commands from the repository root with the [build prerequisites](../../README.md#run-locally) installed.
+For a new installation, run these commands from the repository root with the [build prerequisites](../../docs/deployment.md#build-from-source) installed.
 
 ```sh
 cargo build --release --locked --bin quiet-sync
@@ -12,7 +12,7 @@ sudo install -m 0644 deploy/systemd/quiet-sync.service /etc/systemd/system/quiet
 sudoedit /etc/quiet-sync/config.toml
 ```
 
-Edit the existing `[server]` section. Replace the example domain with your HTTPS origin and configure the reverse proxy to forward HTTP and WebSocket requests at the domain root to `127.0.0.1:8080`.
+Edit the existing `[server]` section. Replace the example domain with your HTTPS origin and [configure the reverse proxy](../../docs/deployment.md#reverse-proxy-checklist) to forward HTTP and WebSocket requests at the domain root to `127.0.0.1:8080`.
 
 ```toml
 [server]
@@ -20,6 +20,8 @@ public_url = "https://sync.example.com"
 listen = "127.0.0.1:8080"
 data_dir = "/var/lib/quiet-sync"
 ```
+
+If your configuration contains `${NAME}` placeholders, [set up the environment file](#use-environment-variables) before running the next commands.
 
 systemd creates `/var/lib/quiet-sync` for the service account on first start. This directory stays writable with `ProtectSystem=strict`. Keep the SQLite database, object store and instance lock there.
 
@@ -36,10 +38,16 @@ Public registration is off by default. Create the first account as the service u
 sudo -u quiet-sync /usr/local/bin/quiet-sync --config /etc/quiet-sync/config.toml account create alice
 ```
 
-If the configuration uses `${NAME}` placeholders, put the corresponding `NAME=value` lines in `/etc/quiet-sync/quiet-sync.env` before starting the service. Keep this optional file owned by root with mode `0600`. For CLI commands, including `check-config`, use the same environment file.
+Sign in at your HTTPS address and [connect Quiet](../../docs/usage.md#pair-quiet).
+
+## Use environment variables
+
+If the configuration uses [environment variables](../../docs/configuration.md#use-environment-variables), put the corresponding `NAME=value` lines in `/etc/quiet-sync/quiet-sync.env` before validation and startup. Keep this optional file owned by root with mode `0600`. Run CLI commands with the same environment file. Replace `account list` in this example with `check-config` or `account create alice` as needed.
 
 ```sh
 sudo systemd-run --pty --uid=quiet-sync --property=EnvironmentFile=/etc/quiet-sync/quiet-sync.env /usr/local/bin/quiet-sync --config /etc/quiet-sync/config.toml account list
 ```
 
-Use `sudo journalctl -u quiet-sync.service` to inspect logs. Restart the service after configuration changes. Before upgrading, run `sudo systemctl stop quiet-sync.service` and [back up the database and object store together](../../README.md#persistence). Replace the binary and start the service again to apply embedded migrations.
+## Operations
+
+Use `sudo journalctl -u quiet-sync.service` to inspect logs. Restart the service after configuration changes. Before upgrading, run `sudo systemctl stop quiet-sync.service` and [back up the database and object store together](../../docs/operations.md#back-up-and-restore-an-instance). Replace the binary and start the service again to apply embedded migrations.

@@ -1,12 +1,12 @@
 # Authentication API
 
-The account API uses a same-origin web session. Quiet uses a separate device token. Both identify one account by its stable user ID.
+Use this reference to automate account and device management. To connect the desktop app, follow [Pair Quiet](usage.md#pair-quiet).
+
+The account center uses a same-origin web session for `/api` requests. Quiet uses a separate device token for authenticated `/v1` requests. Both identify one account by its stable user ID.
 
 ## Obtain a pairing link
 
-Open the server's public URL, sign in and choose **Devices → Pair Device**. Verify your identity, then scan the QR code or copy the link into Quiet. To issue a reusable personal key, choose **Create Key** and save it before closing the dialog. Expand a device to revoke a single session or disconnect that device.
-
-Create an account with `quiet-sync account create alice` and start the server. This example connects the current Quiet client to the selected server. It reads the password from the terminal and passes a one-time link directly to the Quiet CLI. Use the exact configured origin without a trailing slash.
+The following example signs in to an existing [local account](operations.md#create-an-account), approves a single pairing operation and passes the resulting link to the [Quiet CLI](quiet-cli.md). Run it on the computer you want to connect. Set `origin` to the configured public URL without a trailing slash and replace `alice` with your username. Python reads the password from the terminal.
 
 ```sh
 python3 - <<'PY' | quiet sync connect -
@@ -51,7 +51,7 @@ Send JSON with `Content-Type: application/json`. Every `/api` write requires `Or
 | `POST /api/auth/register` | `username`, `password` and optional `email`. Creates a session if public registration is enabled. |
 | `POST /api/auth/login` | Case-sensitive `username` and `password` |
 | `POST /api/auth/logout` | Ends this web session |
-| `GET /api/account` | Profile, username, enabled external identities and personal key rotation time and `allow_account_deletion` |
+| `GET /api/account` | Profile, username, enabled external identities, personal key rotation time and `allow_account_deletion` |
 | `PATCH /api/account` | Update `name`, `email` or `picture`. Use an empty string to clear a field. Pictures require HTTPS URLs. |
 | `POST /api/account/password` | `old_password` and `new_password`. A change or CLI reset revokes all web sessions. |
 | `POST /api/auth/reauth` | Current `password` and one `operation` from the table below |
@@ -95,7 +95,7 @@ Navigate the same browser to the returned `url`. Keep the temporary flow cookie.
 
 ## Quiet devices
 
-`GET /v1/status` supports anonymous discovery. Send `Quiet-Protocol: 4` when exchanging a secret at `POST /v1/auth/pair` with `secret`, `device_id`, `device_name` and `platform`. Subsequent requests also require `Authorization: Bearer <token>`. The browser allowlist applies only to Quiet routes.
+`GET /v1/status` supports anonymous discovery. Send `Quiet-Protocol: 4` when exchanging a secret at `POST /v1/auth/pair` with `secret`, `device_id`, `device_name` and `platform`. Subsequent requests also require `Authorization: Bearer <token>`. The [browser origin allowlist](configuration.md#set-the-public-address) applies to Quiet routes except export downloads.
 
 Use `GET /v1/me` and `GET /v1/sessions` to inspect the current account and its devices. Protocol 4 requires integer limits, so the response represents unlimited values as `9007199254740991`. Configuration and database values retain their unlimited semantics.
 
