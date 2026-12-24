@@ -1,0 +1,8 @@
+[package]
+name = "quiet-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "A self-hosted sync server for Quiet.md"
