@@ -192,6 +192,7 @@ async fn oauth_binds_the_browser_provider_action_and_stable_id_once() {
     let principal = Principal {
         user_id: "alice".into(),
         session_id: "session-1".into(),
+        device_id: None,
         scope: "web",
     };
     let (browser, state) = idp.begin("oauth", Action::Bind(principal.clone())).await;

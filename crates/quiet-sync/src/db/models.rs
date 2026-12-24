@@ -43,6 +43,10 @@ pub struct User {
     pub current_bytes: i64,
     #[default(0)]
     pub pending_bytes: i64,
+    #[default(0)]
+    pub upload_hour: i64,
+    #[default(0)]
+    pub upload_bytes: i64,
 }
 
 #[derive(Model)]

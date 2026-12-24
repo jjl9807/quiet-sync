@@ -2,7 +2,7 @@
 
 An open-source, self-hosted sync server for Quiet.md, built with Rust.
 
-The current build supports local and external accounts, web sessions, and device pairing with Quiet 0.2.16. Library sync, live updates and the web interface are still under development.
+The current build supports local and external accounts, device pairing, two-way library sync and live updates with Quiet 0.2.16. It targets Sync Protocol 4, object version 1 and library format 6. History management, trash, garbage collection, exports and the web interface are still under development.
 
 ## Run locally
 
@@ -62,6 +62,31 @@ An `auto_create` login with a new external identity creates a separate account e
 
 See the [authentication API](docs/authentication.md) to obtain a pairing link. Use it in Quiet's self-hosted server settings or pass it on standard input to `quiet sync connect -`. The CLI can then show the account and devices with `quiet sync status` and `quiet sync devices`.
 
+## Sync a library
+
+Pair both devices with the same account. On the first device, add a local folder to Quiet and enable sync. Skip the first command if the folder already appears in Quiet.
+
+```sh
+quiet folders add "$HOME/Documents/Notes"
+quiet sync on Notes
+quiet sync now Notes
+```
+
+On the second device, choose a new or empty destination for the remote library.
+
+```sh
+quiet sync list-remote
+quiet sync clone Notes "$HOME/Documents/Notes"
+```
+
+After editing on either device, run `quiet sync now Notes` there and then on the other device to check the result. Quiet handles conflicts locally. The server accepts a new version only when its parent matches the current library head. A dropped live connection can catch up over HTTP.
+
+Before switching accounts on the same computer, run `quiet sync logout`. Quiet 0.2.16 keeps the local files and turns off sync for those folders. Pairing directly with another account can leave the previous library ID attached locally and cause a `library_gone` warning on the next sync.
+
+Forward WebSocket upgrades and allow request bodies of at least 32 MiB + 64 KiB at the reverse proxy. Preserve Quiet's JSON error responses and avoid logging authorization or WebSocket subprotocol headers. Only allow trusted browser origins in `server.allowed_origins`.
+
+Files up to 32 MiB use a single blob. Larger files use 8 MiB chunks up to the configured file limit of 1 GiB or less. The server limits expanded snapshot metadata to 64 MiB, including repeated subtrees and path prefixes. If configured, `limits.max_upload_per_hour` counts uploaded object bytes including duplicates in each UTC hour and survives restarts.
+
 ## Persistence
 
 Choose the metadata database and object store independently. The defaults are SQLite at `data/quiet-sync.sqlite3` and a local object store at `data/store/`. Keep the SQLite database and its journal files outside the object store. For PostgreSQL, create a dedicated database and grant the configured role permission to create and migrate tables.
@@ -72,7 +97,9 @@ Use a single instance directory even with remote backends. Only one process may 
 
 To apply migrations separately, stop the server and run `quiet-sync --config /path/to/config.toml migrate`. This command takes the same lock as `serve` and only accesses the database. Both commands reject unknown migration history or missing model columns.
 
-When objects exist, startup checks the key and size of one stored object to catch an empty or incorrect mount. This is a limited check. Full recovery is still under development. The server stops if it detects unfinished uploads, deletions or exports that require recovery.
+Startup samples one confirmed object to detect an empty or incorrect mount. Pending writes are checked at startup and retried in the background. An uncertain S3 write keeps its reservation until the server can verify the bytes or the client uploads the same object again. Unfinished deletions and exports still block startup.
+
+Storage quota counts each object once per user across libraries, including uploads awaiting a commit. Previous versions and unused uploads continue to consume space until garbage collection is available. Monitor disk or bucket usage and keep independent backups.
 
 ## Development
 
@@ -89,5 +116,7 @@ QUIET_SYNC_TEST_POSTGRES="$TEST_DATABASE_URL" cargo test --locked --test databas
 QUIET_SYNC_TEST_POSTGRES="$TEST_AUTH_DATABASE_URL" cargo test --locked --lib auth::accounts::tests::postgres_accounts -- --ignored --exact
 QUIET_SYNC_TEST_POSTGRES="$TEST_AUTH_DATABASE_URL" cargo test --locked --test auth postgres -- --ignored --exact
 QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib storage::tests::s3_round_trip -- --ignored
+QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib s3_redelivery -- --ignored
 QUIET_SYNC_TEST_CONFIG="$TEST_BACKEND_CONFIG" cargo test --locked --bin quiet-sync configured_backends_survive_restart -- --ignored
+QUIET_SYNC_TEST_CONFIG="$TEST_BACKEND_CONFIG" cargo test --locked --test sync configured -- --ignored --exact
 ```

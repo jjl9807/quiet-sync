@@ -140,7 +140,12 @@ fn validate(service: &AuthService, request: &Request, quiet: bool) -> Result<()>
     let path = request.uri().path();
     if quiet {
         let protocol = one(request.headers(), "quiet-protocol")?;
-        if protocol != Some("4") && !(path == "/v1/status" && protocol.is_none()) {
+        // Browser upgrades supply the version in the query. The live handler checks it before accepting the socket.
+        let live = path
+            .strip_prefix("/v1/libraries/")
+            .and_then(|path| path.strip_suffix("/live"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+        if protocol != Some("4") && !(protocol.is_none() && (path == "/v1/status" || live)) {
             return Err(Error::Upgrade);
         }
     } else if !matches!(*request.method(), Method::GET | Method::HEAD)
@@ -164,7 +169,7 @@ fn validate(service: &AuthService, request: &Request, quiet: bool) -> Result<()>
     Ok(())
 }
 
-pub(super) async fn protect(
+pub(crate) async fn protect(
     State(service): State<AuthService>,
     request: Request,
     next: Next,

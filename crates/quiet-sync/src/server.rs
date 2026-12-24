@@ -17,6 +17,7 @@ use quiet_sync::{
     config::{Config, LOCK_FILE},
     db::Database,
     storage::{ObjectKey, ObjectStore},
+    sync::{self, SyncService},
 };
 use toasty::migration::MigrationReport;
 use tokio::{net::TcpListener, sync::watch, time::timeout};
@@ -161,6 +162,7 @@ async fn initialize(config: &Config) -> io::Result<Backends> {
             .await
             .map_err(io::Error::other)?;
     }
+    sync::recover(&db, &store, config).await?;
     Ok(Backends { db, store })
 }
 
@@ -176,7 +178,14 @@ pub async fn run(config: Config) -> io::Result<()> {
     let (shutdown, stop) = watch::channel(());
     let admin = crate::admin::Channel::bind(&config.server.data_dir)?;
     let auth = AuthService::new(backends.db.clone(), config.into());
-    let app = health_routes(backends).merge(auth::routes(auth.clone()));
+    let sync = SyncService::new(auth.clone(), backends.store.clone(), stop.clone());
+    let app = health_routes(backends)
+        .merge(auth::routes(auth.clone()))
+        .merge(sync.routes());
+    let recovery = async move {
+        sync.maintain().await;
+        Ok::<_, io::Error>(())
+    };
     let commands = admin.serve(auth, stop.clone());
     info!(address = %main.local_addr()?, "Serving quiet-sync");
     let http = listen(main, app, stop.clone());
@@ -190,10 +199,12 @@ pub async fn run(config: Config) -> io::Result<()> {
     let signal = async move {
         shutdown_signal().await?;
         info!("Shutting down");
-        drop(shutdown);
+        shutdown.send_replace(());
+        // Upgraded sockets run outside Axum's HTTP drain. Wait for their stop receivers to drop.
+        let _ = timeout(Duration::from_secs(3), shutdown.closed()).await;
         Ok::<_, io::Error>(())
     };
-    tokio::try_join!(signal, http, telemetry, commands)?;
+    tokio::try_join!(signal, http, telemetry, commands, recovery)?;
     Ok(())
 }
 
@@ -233,7 +244,7 @@ mod tests {
     }
 
     async fn exercise_restart(config: Config) {
-        const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+        const SHA: &str = "f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f";
         let _lock = lock_instance(&config.server.data_dir).unwrap();
         let Backends { db, store } = initialize(&config).await.unwrap();
         let key = ObjectKey::new("owner", SHA).unwrap();
@@ -261,17 +272,21 @@ mod tests {
         .await
         .unwrap();
         store.write(&key, b"abc".to_vec()).await.unwrap();
-        drop(db);
-        assert!(initialize(&config).await.is_err());
-        let (db, _) = open_database(&config).await.unwrap();
-        db.write(Some("owner"), async |tx| {
-            toasty::sql::statement("UPDATE objects SET state = 'ready' WHERE user_id = 'owner' AND storage_key = $1")
-                .bind(key.as_str()).exec(tx).await?;
-            toasty::sql::statement("UPDATE users SET reserved_bytes = 0, used_bytes = 3, pending_bytes = 3 WHERE user_id = 'owner'")
-                .exec(tx).await
-        }).await.unwrap();
         drop((db, store));
         let backends = initialize(&config).await.unwrap();
+        let row = backends.db.startup_sample().await.unwrap().unwrap();
+        assert_eq!(row.state, "ready");
+        assert_eq!(row.sha, SHA);
+        let owner = backends
+            .db
+            .read(async |conn| User::filter_by_user_id("owner").first().exec(conn).await)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (owner.reserved_bytes, owner.used_bytes, owner.pending_bytes),
+            (0, 3, 3)
+        );
         assert_eq!(backends.store.read(&key).await.unwrap(), b"abc");
         backends.store.delete(&key).await.unwrap();
         drop(backends);

@@ -68,6 +68,8 @@ jobs:
           EOF
               fi
               cargo test --locked --bin quiet-sync configured_backends_survive_restart -- --ignored
+              cargo test --locked --test sync configured -- --ignored --exact
             done
           done
           cargo test --locked --lib storage::tests::s3_round_trip -- --ignored --exact
+          cargo test --locked --lib sync::objects::tests::s3_redelivery_completes_a_reserved_or_late_upload_once -- --ignored --exact

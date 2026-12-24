@@ -352,7 +352,7 @@ impl AuthService {
             (None, None) => ("", None),
             _ => return Err(Error::Invalid),
         };
-        self.db.write_checked(Some(&p.user_id), async |tx| {
+        let result = self.db.write_checked(Some(&p.user_id), async |tx| {
             require_session(tx, p).await?;
             let mut query = sql::query(format!(
                 "UPDATE sessions SET revoked_at = $1
@@ -367,7 +367,9 @@ impl AuthService {
                 return Err(Error::NotFound);
             }
             let current = rows.iter().any(|row| *row == (p.session_id.as_str(),));
-            Ok(json!({"revoked":rows.len(), "current":current}))
-        }).await
+            Ok::<_, Error>(json!({"revoked":rows.len(), "current":current}))
+        }).await?;
+        let _ = self.revoked.send(p.user_id.as_str().into());
+        Ok(result)
     }
 }

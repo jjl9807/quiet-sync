@@ -115,24 +115,38 @@ impl LocalRoot {
         let part = format!("{key}.part");
         // OpenDAL's FS writer opens with create_new and syncs the file on close. A stale part belongs to recovery.
         op.write_with(&part, bytes).if_not_exists(true).await?;
+        self.commit_part(op, key, &part).await
+    }
+
+    /// A crash may have interrupted the writer before it synced the temporary file.
+    pub(super) async fn sync_file(&self, key: &str) -> Result<()> {
+        self.validate(key, false).await?;
+        fs::File::open(self.path.join(key))
+            .await?
+            .sync_all()
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn commit_part(&self, op: &Operator, key: &str, part: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
         let result = op
-            .rename_with(&part, key)
+            .rename_with(part, key)
             .if_not_exists(true)
             .await
             .map_err(StorageError::from);
         #[cfg(not(target_os = "linux"))]
-        let result = fs::hard_link(self.path.join(&part), self.path.join(key))
+        let result = fs::hard_link(self.path.join(part), self.path.join(key))
             .await
             .map_err(StorageError::from);
         if let Err(error) = result {
             if error == StorageError::AlreadyExists {
-                op.delete(&part).await?;
+                op.delete(part).await?;
             }
             return Err(error);
         }
         #[cfg(not(target_os = "linux"))]
-        op.delete(&part).await?;
+        op.delete(part).await?;
         self.sync_parent(key).await
     }
 

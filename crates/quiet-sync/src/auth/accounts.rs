@@ -106,7 +106,11 @@ impl AuthService {
                     sql::statement(stmt).bind(user_id).exec(tx).await?;
                 }
             }
-            Ok(())
-        }).await
+            Ok::<_, Error>(())
+        }).await?;
+        if !enabled {
+            let _ = self.revoked.send(user_id.into());
+        }
+        Ok(())
     }
 }

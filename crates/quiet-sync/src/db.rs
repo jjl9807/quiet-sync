@@ -16,11 +16,18 @@ use tokio::sync::Mutex;
 
 use crate::config::{self, DatabaseBackend};
 
-const MIGRATIONS: MigrationSet = MigrationSet::new(&[MigrationFile::new(
-    1,
-    "0001_initial.sql",
-    include_str!("../migrations/0001_initial.sql"),
-)]);
+const MIGRATIONS: MigrationSet = MigrationSet::new(&[
+    MigrationFile::new(
+        1,
+        "0001_initial.sql",
+        include_str!("../migrations/0001_initial.sql"),
+    ),
+    MigrationFile::new(
+        2,
+        "0002_upload_traffic.sql",
+        include_str!("../migrations/0002_upload_traffic.sql"),
+    ),
+]);
 
 #[derive(Clone)]
 pub struct Database {
@@ -53,7 +60,7 @@ pub enum DatabaseError {
     Migration,
     #[error("database schema does not match the registered models")]
     Schema,
-    #[error("unfinished uploads, deletions or exports require recovery before startup")]
+    #[error("unfinished deletions or exports require recovery before startup")]
     RecoveryRequired,
     #[error("user does not exist")]
     MissingUser,
@@ -253,11 +260,11 @@ impl Database {
         }
     }
 
-    /// Refuse to serve unfinished work until the corresponding recovery handlers are available.
+    /// Uploads still awaiting storage confirmation are invisible and retried by the recovery worker.
     pub async fn startup_sample(&self) -> Result<Option<models::Object>, DatabaseError> {
         let mut db = self.pool.clone();
         let pending = sql::query(
-            "SELECT 1 WHERE EXISTS (SELECT 1 FROM objects WHERE state <> 'ready')
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM objects WHERE state = 'deleting')
                 OR EXISTS (SELECT 1 FROM users WHERE state = 'deleting')
                 OR EXISTS (SELECT 1 FROM exports WHERE state = 'running'
                     OR (state <> 'ready' AND archive_key IS NOT NULL))",
@@ -268,12 +275,14 @@ impl Database {
         if !pending.is_empty() {
             return Err(DatabaseError::RecoveryRequired);
         }
-        Ok(models::Object::all()
-            .limit(1)
-            .exec(&mut db)
-            .await
-            .map_err(DatabaseError::Query)?
-            .pop())
+        Ok(
+            models::Object::filter(models::Object::fields().state().eq("ready"))
+                .limit(1)
+                .exec(&mut db)
+                .await
+                .map_err(DatabaseError::Query)?
+                .pop(),
+        )
     }
 
     pub async fn available(&self) -> bool {
@@ -294,5 +303,42 @@ impl Database {
             .exec(&mut self.pool.clone())
             .await
             .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upgrading_existing_users_preserves_usage_and_initializes_hourly_traffic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&config::Database {
+            backend: DatabaseBackend::Sqlite {
+                path: dir.path().join("db.sqlite3"),
+            },
+            pool_size: 2,
+        })
+        .await
+        .unwrap();
+        MigrationSet::new(&MIGRATIONS.migrations()[..1])
+            .apply(&db.pool)
+            .await
+            .unwrap();
+        db.write(None, async |tx| {
+            sql::statement("INSERT INTO users (user_id, used_bytes) VALUES ('alice', 123)")
+                .exec(tx)
+                .await
+        })
+        .await
+        .unwrap();
+        let report = db.migrate().await.unwrap();
+        assert_eq!((report.applied(), report.skipped()), (1, 1));
+        let owner = db
+            .read(async |conn| models::User::filter_by_user_id("alice").get(conn).await)
+            .await
+            .unwrap();
+        assert_eq!(owner.used_bytes, 123);
+        assert_eq!((owner.upload_hour, owner.upload_bytes), (0, 0));
     }
 }

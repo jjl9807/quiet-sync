@@ -3,7 +3,7 @@
 mod accounts;
 mod device;
 mod external;
-mod policy;
+pub(crate) mod policy;
 mod web;
 
 use std::{
@@ -34,16 +34,18 @@ use crate::{
 
 #[derive(Clone)]
 pub struct AuthService {
-    db: Database,
-    config: Arc<Config>,
+    pub(crate) db: Database,
+    pub(crate) config: Arc<Config>,
+    pub(crate) revoked: tokio::sync::broadcast::Sender<Arc<str>>,
     flows: Arc<external::Flows>,
     policy: Arc<policy::Policy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Principal {
-    user_id: String,
+    pub(crate) user_id: String,
     session_id: String,
+    pub(crate) device_id: Option<String>,
     scope: &'static str,
 }
 
@@ -119,7 +121,7 @@ impl IntoResponse for Error {
     }
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -141,7 +143,7 @@ fn digest(purpose: &str, raw: &str) -> String {
     format!("{hash:x}")
 }
 
-fn bearer(headers: &HeaderMap) -> Result<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Result<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let (scheme, value) = values
         .next()
@@ -172,9 +174,16 @@ async fn issue_web(tx: &mut dyn Executor, config: &Config, user_id: &str) -> Res
 }
 
 /// Recheck under the owner's write lock so a concurrent revocation cannot race a mutation.
-async fn require_session(tx: &mut dyn Executor, p: &Principal) -> Result<()> {
+pub(crate) async fn require_session(tx: &mut dyn Executor, p: &Principal) -> Result<()> {
+    session_expiry(tx, p)
+        .await?
+        .map(|_| ())
+        .ok_or(Error::Unauthorized)
+}
+
+async fn session_expiry(tx: &mut dyn Executor, p: &Principal) -> toasty::Result<Option<i64>> {
     let rows = sql::query(
-        "SELECT s.session_id FROM sessions s JOIN users u ON u.user_id = s.user_id
+        "SELECT s.expires_at FROM sessions s JOIN users u ON u.user_id = s.user_id
          WHERE s.session_id = $1 AND s.user_id = $2 AND s.scope = $3
          AND s.revoked_at IS NULL AND s.expires_at > $4 AND u.state = 'active'",
     )
@@ -184,23 +193,33 @@ async fn require_session(tx: &mut dyn Executor, p: &Principal) -> Result<()> {
     .bind(now())
     .exec(tx)
     .await?;
-    if rows.is_empty() {
-        return Err(Error::Unauthorized);
-    }
-    Ok(())
+    Ok(rows
+        .first()
+        .and_then(|row| match row.as_record_unwrap()[0] {
+            Value::I64(expires) => Some(expires),
+            _ => None,
+        }))
 }
 
 impl AuthService {
+    pub(crate) async fn expires(&self, p: &Principal) -> Result<i64> {
+        self.db
+            .read(async |conn| session_expiry(conn, p).await)
+            .await?
+            .ok_or(Error::Unauthorized)
+    }
+
     pub fn new(db: Database, config: Arc<Config>) -> Self {
         Self {
             db,
             config,
             flows: Arc::default(),
             policy: Arc::default(),
+            revoked: tokio::sync::broadcast::Sender::new(64),
         }
     }
 
-    async fn authenticate(&self, raw: &str, scope: &'static str) -> Result<Principal> {
+    pub(crate) async fn authenticate(&self, raw: &str, scope: &'static str) -> Result<Principal> {
         let prefix = match scope {
             "web" => "qw_",
             "device" => "qs_",
@@ -214,7 +233,7 @@ impl AuthService {
             .db
             .read(async |conn| {
                 sql::query(
-                    "SELECT s.user_id, s.session_id, s.last_seen_at FROM sessions s
+                    "SELECT s.user_id, s.session_id, s.last_seen_at, s.device_id FROM sessions s
                  JOIN users u ON u.user_id = s.user_id WHERE s.token_digest = $1 AND s.scope = $2
                  AND s.revoked_at IS NULL AND s.expires_at > $3 AND u.state = 'active'",
                 )
@@ -230,6 +249,7 @@ impl AuthService {
             user_id: row[0].as_str().ok_or(Error::Internal)?.to_owned(),
             session_id: row[1].as_str().ok_or(Error::Internal)?.to_owned(),
             scope,
+            device_id: row[3].as_str().map(str::to_owned),
         };
         let Value::I64(seen) = row[2] else {
             return Err(Error::Internal);

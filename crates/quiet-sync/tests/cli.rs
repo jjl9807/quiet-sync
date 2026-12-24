@@ -169,7 +169,7 @@ fn offline_migrations_are_repeatable_and_leave_the_object_store_untouched() {
         "server.public_url = 'http://localhost'\ndatabase.path = 'db/nested.sqlite3'",
     )
     .unwrap();
-    for expected in ["applied: 1, skipped: 0", "applied: 0, skipped: 1"] {
+    for expected in ["applied: 2, skipped: 0", "applied: 0, skipped: 2"] {
         let result = cli(dir.path()).arg("migrate").output().unwrap();
         assert!(result.status.success(), "{result:?}");
         assert!(String::from_utf8(result.stdout).unwrap().contains(expected));

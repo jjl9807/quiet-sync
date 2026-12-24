@@ -181,6 +181,52 @@ impl ObjectStore {
         Ok(bytes.to_vec())
     }
 
+    /// Recover only the key of an abandoned upload. A missing S3 key may still be in flight.
+    pub(crate) async fn recover_upload<T>(
+        &self,
+        key: &ObjectKey,
+        size: u64,
+        validate: impl Fn(Vec<u8>) -> Option<T>,
+    ) -> Result<Option<T>> {
+        let check = async |key: &ObjectKey| {
+            self.verify_size(key, size).await?;
+            let bytes = self.read(key).await?;
+            if bytes.len() as u64 != size {
+                return Err(StorageError::Verification);
+            }
+            validate(bytes).ok_or(StorageError::Verification)
+        };
+        let result = check(key).await;
+        let Some(root) = &self.local else {
+            return result.map(Some);
+        };
+        let part = ObjectKey(format!("{}.part", key.as_str()));
+        root.validate(part.as_str(), false).await?;
+        let recovered = match result {
+            Ok(data) => Some(data),
+            Err(StorageError::NotFound | StorageError::Verification) => {
+                if matches!(result, Err(StorageError::Verification)) {
+                    self.delete(key).await?;
+                }
+                match check(&part).await {
+                    Ok(data) => {
+                        root.sync_file(part.as_str()).await?;
+                        root.commit_part(&self.operator, key.as_str(), part.as_str())
+                            .await?;
+                        self.verify_size(key, size).await?;
+                        return Ok(Some(data));
+                    }
+                    Err(StorageError::NotFound | StorageError::Verification) => None,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        self.operator.delete(part.as_str()).await?;
+        root.sync_parent(key.as_str()).await?;
+        Ok(recovered)
+    }
+
     async fn lookup<T>(&self, result: opendal::Result<T>) -> Result<T> {
         match result {
             Ok(value) => Ok(value),
