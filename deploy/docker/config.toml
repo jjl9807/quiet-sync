@@ -1,0 +1,4 @@
+[server]
+public_url = "${QUIET_SYNC_PUBLIC_URL}"
+listen = "0.0.0.0:8080"
+data_dir = "/var/lib/quiet-sync"

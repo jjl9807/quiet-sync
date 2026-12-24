@@ -25,6 +25,10 @@ Open [the account center](http://127.0.0.1:8080/) and sign in as `alice`. Choose
 | `GET /ready` | Returns 200 when the database and object store respond to read probes. Returns 503 on failure or a three-second timeout. |
 | `GET /metrics` | Exposes build information only on the optional metrics listener. |
 
+## Deployment
+
+Run `docker compose up --build --wait` from the repository root to start [Docker Compose](deploy/docker/README.md#docker-compose). See also [docker run](deploy/docker/README.md#docker-run) and the [systemd service](deploy/systemd/README.md) for Linux. All examples use `/etc/quiet-sync/config.toml` and store instance data in `/var/lib/quiet-sync`. Run one server per instance and forward HTTP and WebSocket traffic from a TLS reverse proxy at the domain root.
+
 ## Configuration
 
 The default configuration file is `config.toml` in the working directory. Use `quiet-sync --config /path/to/config.toml check-config` to validate a different file. The check creates no files, acquires no lock and makes no network calls. It cannot verify remote credentials or backend availability.

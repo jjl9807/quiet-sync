@@ -1,0 +1,17 @@
+# Only send build inputs. Instance data, local configuration and credentials stay on the host.
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!crates/quiet-sync/Cargo.toml
+!crates/quiet-sync/build.rs
+!crates/quiet-sync/migrations/**
+!crates/quiet-sync/src/**
+!web/package.json
+!web/package-lock.json
+!web/index.html
+!web/tsconfig.json
+!web/vite.config.ts
+!web/public/**
+!web/src/**
+!deploy/docker/config.toml

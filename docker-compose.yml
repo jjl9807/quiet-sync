@@ -1,0 +1,29 @@
+name: quiet-sync
+
+services:
+  quiet-sync:
+    build: .
+    image: quiet-sync:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      QUIET_SYNC_PUBLIC_URL: "${QUIET_SYNC_PUBLIC_URL:-http://127.0.0.1:${QUIET_SYNC_PORT:-8080}}"
+    ports:
+      - "127.0.0.1:${QUIET_SYNC_PORT:-8080}:8080"
+    volumes:
+      - data:/var/lib/quiet-sync
+      - type: bind
+        source: ${QUIET_SYNC_CONFIG:-./deploy/docker/config.toml}
+        target: /etc/quiet-sync/config.toml
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  data:
+    name: ${COMPOSE_PROJECT_NAME}-data

@@ -1,0 +1,26 @@
+[Unit]
+Description=Quiet sync server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=quiet-sync
+Group=quiet-sync
+StateDirectory=quiet-sync
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=-/etc/quiet-sync/quiet-sync.env
+ExecStart=/usr/local/bin/quiet-sync --config /etc/quiet-sync/config.toml serve
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
