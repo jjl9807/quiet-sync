@@ -95,6 +95,8 @@ async fn run(
     scope: Scope,
     actor: Option<&Principal>,
 ) -> Result<Report> {
+    // A second sweep would retry the same deleting keys during storage I/O. Only collectors wait here.
+    let _collector = s.collectors.get(user).lock_owned().await;
     let mut report = Report::default();
     loop {
         let batch = {
@@ -129,7 +131,7 @@ async fn run(
             .await?;
             batch
         };
-        // The original key is never reused, even if another collector finishes before this one.
+        // Release the snapshot lock before storage I/O so uploads and reads can proceed.
         let last = batch.len() < BATCH;
         for item in batch {
             if let Err(error) = s.store.purge(&item.key).await {

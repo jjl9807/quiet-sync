@@ -10,8 +10,11 @@ use quiet_sync::{
     auth::{self, AuthService},
     config::Config,
     db::Database,
+    storage::ObjectStore,
+    sync::SyncService,
 };
 use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -21,16 +24,20 @@ async fn sqlite() {
 }
 
 #[tokio::test]
+async fn devices_survive_the_switch_to_external_login() {
+    change_login_policy("").await;
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable database at QUIET_SYNC_TEST_POSTGRES"]
 async fn postgres() {
-    exercise(
-        r#"
+    let database = r#"
         [database]
         backend = "postgresql"
         url = "${QUIET_SYNC_TEST_POSTGRES}"
-        "#,
-    )
-    .await;
+        "#;
+    exercise(database).await;
+    change_login_policy(database).await;
 }
 
 struct Client {
@@ -282,4 +289,135 @@ async fn exercise(database: &str) {
         .session(true);
     third.get("/api/account", 401).await;
     guest.send(device(), Value::Null, 200).await;
+}
+
+async fn change_login_policy(database: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    let load = |policy: &str| {
+        let settings = format!(
+            r#"
+            server.public_url = "https://sync.example.org"
+            auth.web_session_hours = 2
+            {policy}
+            [[auth.providers]]
+            type = "oidc"
+            name = "Team"
+            issuer = "https://id.example.org"
+            client_id = "client"
+            client_secret = "test"
+            {database}
+            "#
+        );
+        fs::write(&file, settings).unwrap();
+        Config::load(&file).unwrap()
+    };
+    let mixed = load("auth.password.allow_registration = false");
+    let db = Database::open(&mixed.database).await.unwrap();
+    db.migrate().await.unwrap();
+    let auth = AuthService::new(db.clone(), Arc::new(mixed));
+    let username = Uuid::new_v4().simple().to_string();
+    let password = "test password";
+    let id = auth
+        .create_account(Some(&username), Some(password), None)
+        .await
+        .unwrap();
+    let guest = Client {
+        app: auth::routes(auth),
+        cookie: None,
+    };
+    let providers = json!([{"id":"Team", "name":"Team"}]);
+    assert_eq!(
+        guest.get("/api/auth/methods", 200).await,
+        json!({"password":true, "registration":false, "providers":providers})
+    );
+    let credentials = json!({"username":username, "password":password});
+    let registration = json!({"username":"new", "password":password});
+    guest
+        .post("/api/auth/register", registration.clone(), 403)
+        .await;
+    let web = guest.sign_in("/api/auth/login", credentials.clone()).await;
+    web.post(
+        "/api/auth/reauth",
+        json!({"operation":"pair","password":password}),
+        200,
+    )
+    .await;
+    let code = web.post("/api/pair", Value::Null, 200).await;
+    let redeem = |code: &Value, device: &str| {
+        json!({
+            "secret":code["code"], "device_id":device, "device_name":device, "platform":"web",
+        })
+    };
+    let first = guest
+        .post("/v1/auth/pair", redeem(&code, "desktop"), 200)
+        .await;
+    let bearer = format!("Bearer {}", first["token"].as_str().unwrap());
+    let me = || Request::get("/v1/me").header(AUTHORIZATION, &bearer);
+    let official = "https://app.quiet.md";
+    let allowed = guest
+        .send(me().header(ORIGIN, official), Value::Null, 200)
+        .await;
+    assert_eq!(allowed.headers[ACCESS_CONTROL_ALLOW_ORIGIN], official);
+
+    // Rebuild the routes with both password login and cross-origin browser access disabled.
+    let external = load(
+        r#"
+        auth.password.enabled = false
+        auth.password.allow_registration = true
+        server.allowed_origins = []
+    "#,
+    );
+    let store = ObjectStore::open(&external.storage).await.unwrap();
+    let auth = AuthService::new(db, Arc::new(external));
+    let (_stop, rx) = tokio::sync::watch::channel(());
+    let sync = SyncService::new(auth.clone(), store, rx);
+    let guest = Client {
+        app: auth::routes(auth.clone()).merge(sync.routes()),
+        cookie: None,
+    };
+    assert_eq!(
+        guest.get("/api/auth/methods", 200).await,
+        json!({"password":false, "registration":false, "providers":providers})
+    );
+    guest.post("/api/auth/login", credentials, 403).await;
+    guest.post("/api/auth/register", registration, 403).await;
+    let denied = guest
+        .send(me().header(ORIGIN, official), Value::Null, 403)
+        .await;
+    assert!(!denied.headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+    let same_origin = guest
+        .send(
+            me().header(ORIGIN, "https://sync.example.org"),
+            Value::Null,
+            200,
+        )
+        .await;
+    assert_eq!(same_origin.body["user"]["id"], id);
+
+    // The original device can issue a code and transfer an object to a newly paired device.
+    let issue = Request::post("/v1/pair").header(AUTHORIZATION, &bearer);
+    let code = guest.send(issue, Value::Null, 200).await.body;
+    let second = guest
+        .post("/v1/auth/pair", redeem(&code, "phone"), 200)
+        .await;
+    assert_eq!(second["user"]["id"], id);
+    let note = json!("Synced after switching to external login");
+    let bytes = note.to_string();
+    let sha = Sha1::digest(format!("blob {}\0{bytes}", bytes.len()));
+    let path = format!("/v1/objects/{sha:x}");
+    let put = Request::put(&path)
+        .header(AUTHORIZATION, &bearer)
+        .header("quiet-object", "blob");
+    guest.send(put, note.clone(), 200).await;
+    let read = || {
+        Request::get(&path).header(
+            AUTHORIZATION,
+            format!("Bearer {}", second["token"].as_str().unwrap()),
+        )
+    };
+    assert_eq!(guest.send(read(), Value::Null, 200).await.body, note);
+    auth.set_enabled(&id, false).await.unwrap();
+    guest.send(me(), Value::Null, 401).await;
+    guest.send(read(), Value::Null, 401).await;
 }

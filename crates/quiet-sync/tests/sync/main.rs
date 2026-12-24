@@ -32,6 +32,7 @@ async fn configured() {
 struct Object {
     sha: String,
     frame: Vec<u8>,
+    size: usize,
 }
 
 fn object(kind: &str, bytes: &[u8]) -> Object {
@@ -41,7 +42,21 @@ fn object(kind: &str, bytes: &[u8]) -> Object {
     let sha = format!("{hash:x}");
     let mut frame = format!("{sha} {kind} {}\n", bytes.len()).into_bytes();
     frame.extend(bytes);
-    Object { sha, frame }
+    Object {
+        sha,
+        frame,
+        size: bytes.len(),
+    }
+}
+
+fn pdf_tree(blob: &Object) -> Object {
+    object(
+        "tree",
+        &serde_json::to_vec(&json!([{
+            "name":"demo.pdf", "kind":"file", "sha":blob.sha, "size":blob.size
+        }]))
+        .unwrap(),
+    )
 }
 
 fn commit(tree: &Object, parent: Option<&str>, name: &str) -> Object {
@@ -136,13 +151,7 @@ async fn exercise(mut config: Config) {
 
     let raw = b"binary\n\0\xff";
     let blob = object("blob", raw);
-    let tree = object(
-        "tree",
-        &serde_json::to_vec(&json!([{
-            "name":"demo.pdf", "kind":"file", "sha":blob.sha, "size":raw.len()
-        }]))
-        .unwrap(),
-    );
+    let tree = pdf_tree(&blob);
     let first = commit(&tree, None, "A");
     let combined = format!("{path}/commit");
     let head = format!("{path}/head");
@@ -151,7 +160,18 @@ async fn exercise(mut config: Config) {
     let failed = json_reply(a.request(Method::POST, &combined).body(retry.clone()), 409).await;
     assert_eq!(failed["error"]["code"], "missing_objects");
     assert_eq!(failed["error"]["missing"], json!([blob.sha]));
-    assert_eq!(a.get(&head).await["seq"], 0);
+    assert_eq!(a.get(&head).await, json!({"commit":null,"seq":0}));
+    assert_eq!(a.get(&format!("{path}/log")).await["commits"], json!([]));
+    let history = format!("{path}/history");
+    let file = json!({"path":"demo.pdf"});
+    assert_eq!(
+        a.post(&history, file.clone(), 200).await["versions"],
+        json!([])
+    );
+    let staged = a.get("me").await["usage"].clone();
+    assert_eq!(staged["current"], 0);
+    assert_eq!(staged["pending"], first.size + tree.size);
+    assert_eq!(staged["history"], staged["pending"]);
     let blob_path = format!("objects/{}", blob.sha);
     let put = || {
         a.request(Method::PUT, &blob_path)
@@ -161,7 +181,7 @@ async fn exercise(mut config: Config) {
     json_reply(put().body(raw.as_slice()), 200).await;
     let usage = a.get("me").await["usage"].clone();
     assert_eq!(usage["current"], 0);
-    assert!(usage["pending"].as_u64().unwrap() > 0);
+    assert_eq!(usage["pending"], first.size + tree.size + blob.size);
     json_reply(put().body(raw.as_slice()), 200).await;
     assert_eq!(a.get("me").await["usage"], usage);
     let got = response(b.request(Method::GET, &blob_path), 200).await;
@@ -196,6 +216,7 @@ async fn exercise(mut config: Config) {
     // A second socket for B must not change the device count. A must not receive its own head.
     source.send(Message::Ping(vec![1].into())).await.unwrap();
     assert_eq!(recv(&mut source).await, Message::Pong(vec![1].into()));
+    // Disconnect both devices so neither can learn the next HEAD from a notification.
     drop((browser, native, source));
 
     let current = a.get("me").await["usage"].clone();
@@ -214,9 +235,19 @@ async fn exercise(mut config: Config) {
     .await;
     assert_eq!(invalid["error"]["code"], "bad_object");
 
-    let left = commit(&empty, Some(&first.sha), "A");
-    let right = commit(&empty, Some(&first.sha), "B");
-    let all = [&left.frame[..], &right.frame].concat();
+    let revision = |name: &str| {
+        let blob = object("blob", name.as_bytes());
+        let tree = pdf_tree(&blob);
+        [commit(&tree, Some(&first.sha), name), tree, blob]
+    };
+    let left = revision("A");
+    let right = revision("B");
+    let all: Vec<u8> = left
+        .iter()
+        .chain(&right)
+        .flat_map(|o| &o.frame)
+        .copied()
+        .collect();
     json_reply(
         a.request(Method::POST, "objects/upload")
             .header("quiet-object", "blob")
@@ -229,64 +260,74 @@ async fn exercise(mut config: Config) {
             .body(push(c, Some(&first.sha), &[]))
             .send()
     };
-    let (left_result, right_result) = tokio::join!(advance(&a, &left), advance(&b, &right));
-    let (won, lost) = match (left_result.unwrap(), right_result.unwrap()) {
-        (x, y) if x.status() == 200 => (x, y),
-        (x, y) => (y, x),
+    let (left_result, right_result) = tokio::join!(advance(&a, &left[0]), advance(&b, &right[0]));
+    let (won, lost, winner, loser, offline) = match (left_result.unwrap(), right_result.unwrap()) {
+        (x, y) if x.status() == 200 => (x, y, &left, &right, &b),
+        (x, y) => (y, x, &right, &left, &a),
     };
     assert_eq!(won.status(), 200);
     assert_eq!(lost.status(), 409);
     let new = won.json::<Value>().await.unwrap();
     let conflict = lost.json::<Value>().await.unwrap();
-    assert_eq!(new["seq"], 2);
+    let [tip, root, content] = winner;
+    assert_eq!(new, json!({"seq":2,"commit":tip.sha}));
     assert_eq!(conflict["error"]["code"], "head_moved");
     assert_eq!(conflict["error"]["head"], new);
-    assert_eq!(b.get(&head).await, new);
-    assert_eq!(b.get(&path).await["files"], 0);
+    assert_eq!(offline.get(&head).await, new);
+    assert_eq!(offline.get(&path).await["files"], 1);
+    let versions = offline.post(&history, file, 200).await;
+    assert_eq!(versions["versions"][0]["commit"], tip.sha);
+    assert_eq!(versions["versions"][0]["sha"], content.sha);
+    assert_eq!(versions["versions"][1]["sha"], blob.sha);
+    let billed = offline.get("me").await["usage"].clone();
+    let pending = bad.size + empty.size + loser.iter().map(|o| o.size).sum::<usize>();
+    assert_eq!(billed["current"], tip.size + root.size + content.size);
+    assert_eq!(billed["pending"], pending);
+    assert_eq!(
+        billed["history"],
+        first.size + tree.size + blob.size + pending
+    );
     let retained = server.db.read(async |conn| {
         sql::query("SELECT (SELECT COUNT(*) FROM library_commits WHERE user_id = 'writer'),
                            (SELECT COUNT(*) FROM file_versions WHERE user_id = 'writer'),
                            (SELECT COUNT(*) FROM objects WHERE user_id = 'writer' AND active_heads > 0)")
             .exec(conn).await
     }).await.unwrap();
-    assert_eq!(retained[0], (2_i64, 2_i64, 2_i64));
+    assert_eq!(retained[0], (2_i64, 2_i64, 3_i64));
+    data::collect_shared(&server, offline, &first, tip, &billed).await;
+    let old_blob = response(offline.request(Method::GET, &blob_path), 200).await;
+    assert_eq!(&old_blob.bytes().await.unwrap()[..], raw);
     let changes = format!("{path}/changes");
-    let pull = |body: Value| a.request(Method::POST, &changes).json(&body);
-    let reply = response(pull(json!({"from":null,"to":first.sha,"budget":0})), 200)
-        .await
-        .bytes()
-        .await
-        .unwrap();
+    let pull = async |body: Value| {
+        let req = offline.request(Method::POST, &changes).json(&body);
+        response(req, 200).await.bytes().await.unwrap()
+    };
+    let reply = pull(json!({"from":null,"to":first.sha,"budget":0})).await;
     let (header, frames) = decode(&reply);
     assert_eq!(
         header,
         json!({"head":new,"to":first.sha,"changes":[change]})
     );
     assert_eq!(frames, [&first.frame[..], &tree.frame].concat());
-    for input in [
-        json!({"from":first.sha}),
-        json!({"from":first.sha,"to":null}),
-    ] {
-        let reply = response(pull(input.clone()), 200)
-            .await
-            .bytes()
-            .await
-            .unwrap();
-        let (header, _) = decode(&reply);
-        assert_eq!(
-            header["to"],
-            input.get("to").unwrap_or(&new["commit"]).clone()
-        );
-        assert_eq!(
-            header["changes"],
-            json!([{"path":"demo.pdf","before":blob.sha,"sha":null,"size":0}])
-        );
-    }
+    let reply = pull(json!({"from":first.sha})).await;
+    let (header, frames) = decode(&reply);
+    let edit = json!({"path":"demo.pdf","before":blob.sha,"sha":content.sha,"size":content.size});
+    assert_eq!(header, json!({"head":new,"to":tip.sha,"changes":[edit]}));
+    assert_eq!(
+        frames,
+        [&tip.frame[..], &root.frame, &content.frame].concat()
+    );
+    let reply = pull(json!({"from":first.sha,"to":null})).await;
+    let deletion = json!({"path":"demo.pdf","before":blob.sha,"sha":null,"size":0});
+    assert_eq!(
+        decode(&reply).0,
+        json!({"head":new,"to":null,"changes":[deletion]})
+    );
     for (input, expected) in [
         (json!({"from":new["commit"]}), json!([])),
         (json!({"from":"0".repeat(40)}), Value::Null),
     ] {
-        let reply = response(pull(input), 200).await.bytes().await.unwrap();
+        let reply = pull(input).await;
         assert_eq!(decode(&reply).0["changes"], expected);
     }
 
@@ -296,7 +337,7 @@ async fn exercise(mut config: Config) {
     let other_path = format!("libraries/{}", separate["id"].as_str().unwrap());
     let mut independent = other.open(&other_path, true).await;
     assert_eq!(text(&mut independent).await["seq"], 0);
-    check_sessions(&server, &path, &key, &a, &b).await;
+    check_sessions(&server, &path, &key, &a, &b, &tip.sha).await;
     data::exercise(&server).await;
     independent
         .send(Message::Text(r#"{"type":"ping"}"#.into()))
@@ -310,9 +351,10 @@ async fn exercise(mut config: Config) {
     assert_eq!(u16::from(close.code), 1001);
 }
 
-async fn check_sessions(server: &Server, path: &str, key: &str, a: &Device, b: &Device) {
+async fn check_sessions(server: &Server, path: &str, key: &str, a: &Device, b: &Device, tip: &str) {
+    let latest = json!({"type":"head","seq":2,"commit":tip});
     let mut reconnected = b.open(path, true).await;
-    assert_eq!(text(&mut reconnected).await["seq"], 2);
+    assert_eq!(text(&mut reconnected).await, latest);
     json_reply(b.request(Method::POST, "auth/logout"), 200).await;
     unauthorized(&mut reconnected).await;
     refused(b.handshake(path, false), 401).await;
@@ -321,10 +363,10 @@ async fn check_sessions(server: &Server, path: &str, key: &str, a: &Device, b: &
         sql::statement("UPDATE sessions SET expires_at = last_seen_at + 1500 WHERE device_id = 'short-lived'").exec(tx).await
     }).await.unwrap();
     let mut socket = expiring.open(path, true).await;
-    assert_eq!(text(&mut socket).await["seq"], 2);
+    assert_eq!(text(&mut socket).await, latest);
     unauthorized(&mut socket).await;
     let mut connected = a.open(path, true).await;
-    assert_eq!(text(&mut connected).await["seq"], 2);
+    assert_eq!(text(&mut connected).await, latest);
     server.auth.set_enabled("writer", false).await.unwrap();
     unauthorized(&mut connected).await;
 }

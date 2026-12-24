@@ -98,7 +98,8 @@ jobs:
               cargo test --locked --bin quiet-sync configured_backends_survive_restart -- --ignored
               cargo test --locked --test sync configured -- --ignored --exact
               if [[ "$store" == s3 ]]; then
-                cargo test --locked --lib s3_purge -- --ignored
+                # Moto lists versions across the whole bucket, even for unrelated test prefixes.
+                cargo test --locked --lib s3_purge -- --ignored --test-threads=1
                 cargo test --locked --lib multipart_round_trip -- --ignored
               fi
             done

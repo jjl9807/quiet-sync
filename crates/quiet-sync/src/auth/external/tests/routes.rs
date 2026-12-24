@@ -8,8 +8,17 @@ use tower::ServiceExt;
 use super::*;
 use crate::{
     auth::{self, AuthService},
+    config::Provisioning,
     db::Database,
 };
+
+async fn service(config: Config, flows: Flows) -> AuthService {
+    let db = Database::open(&config.database).await.unwrap();
+    db.migrate().await.unwrap();
+    let mut service = AuthService::new(db, Arc::new(config));
+    service.flows = Arc::new(flows);
+    service
+}
 
 async fn request(app: &Router, path: &str, cookies: &str, body: Option<Value>) -> Response {
     let mut builder = Request::builder().uri(path);
@@ -78,13 +87,24 @@ async fn begin(
 
 #[tokio::test]
 async fn callback_issues_one_session_and_reauth_approves_one_pairing() {
-    let idp = Idp::start(CoreJsonWebKeySet::new(vec![])).await;
-    let db = Database::open(&idp.config.database).await.unwrap();
-    db.migrate().await.unwrap();
-    let mut service = AuthService::new(db, Arc::new(idp.config));
-    service.flows = Arc::new(idp.flows);
-    let app = auth::routes(service);
+    let mut idp = Idp::start(CoreJsonWebKeySet::new(vec![])).await;
+    idp.config.auth.password.enabled = false;
+    idp.config.auth.providers[1].provisioning = Provisioning::BindOnly;
+    let service = service(idp.config, idp.flows).await;
+    let app = auth::routes(service.clone());
     idp.grant.lock().unwrap().userinfo = json!({"accounts":[{"id":"007"}]});
+    let (callback, browser) = begin(&app, &idp.grant, "", json!({"action":"login"})).await;
+    let denied = request(&app, &callback, &browser, None).await;
+    assert_eq!(denied.headers()[header::LOCATION], "/auth/failed");
+    assert!(!denied.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(service.list_accounts().await.unwrap(), json!([]));
+
+    let owner = service.create_account(None, None, None).await.unwrap();
+    let identity = Identity {
+        provider: "oauth".into(),
+        subject: "007".into(),
+    };
+    service.prebind(&owner, &identity).await.unwrap();
     let (callback, browser) = begin(&app, &idp.grant, "", json!({"action":"login"})).await;
     let login = request(&app, &callback, &browser, None).await;
     assert_eq!(login.status(), StatusCode::SEE_OTHER);
@@ -95,7 +115,7 @@ async fn callback_issues_one_session_and_reauth_approves_one_pairing() {
     assert_eq!(replay.status(), StatusCode::SEE_OTHER);
     assert_eq!(replay.headers()[header::LOCATION], "/auth/failed");
     let account = json_body(request(&app, "/api/account", &session, None).await).await;
-    assert!(account["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert_eq!(account["id"], owner);
     assert_eq!(
         account["identities"],
         json!([{"provider":"oauth","subject":"007"}])
@@ -119,13 +139,44 @@ async fn callback_issues_one_session_and_reauth_approves_one_pairing() {
 }
 
 #[tokio::test]
+async fn shared_email_does_not_link_local_or_external_accounts() {
+    let idp = Idp::start(CoreJsonWebKeySet::new(vec![])).await;
+    let service = service(idp.config, idp.flows).await;
+    let shared = "shared@example.org";
+    let local = service
+        .create_account(Some("local"), Some("password"), Some(shared))
+        .await
+        .unwrap();
+    let app = auth::routes(service.clone());
+    let login = async |subject: &str, email: &str| {
+        idp.grant.lock().unwrap().userinfo =
+            json!({"accounts":[{"id":subject,"email":email}],"email":email});
+        let (path, browser) = begin(&app, &idp.grant, "", json!({"action":"login"})).await;
+        let response = request(&app, &path, &browser, None).await;
+        assert_eq!(response.headers()[header::LOCATION], "/auth/complete");
+        let session = cookie(&response, "__Host-quiet_session=");
+        let account = json_body(request(&app, "/api/account", &session, None).await).await;
+        assert_eq!(
+            account["identities"],
+            json!([{"provider":"oauth","subject":subject}])
+        );
+        account["id"].as_str().unwrap().to_owned()
+    };
+    let alice = login("alice", shared).await;
+    let bob = login("bob", shared).await;
+    assert_ne!(alice, local);
+    assert_ne!(bob, local);
+    assert_ne!(alice, bob);
+    assert_eq!(login("alice", "new@example.org").await, alice);
+    assert_eq!(login("bob", shared).await, bob);
+    let accounts = service.list_accounts().await.unwrap();
+    assert_eq!(accounts.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn binding_requires_the_original_live_browser_session_on_return() {
     let idp = Idp::start(CoreJsonWebKeySet::new(vec![])).await;
-    let db = Database::open(&idp.config.database).await.unwrap();
-    db.migrate().await.unwrap();
-    let mut service = AuthService::new(db, Arc::new(idp.config));
-    service.flows = Arc::new(idp.flows);
-    let app = auth::routes(service);
+    let app = auth::routes(service(idp.config, idp.flows).await);
     let login = async |subject: &str| {
         idp.grant.lock().unwrap().userinfo = json!({"accounts":[{"id":subject}]});
         let (path, browser) = begin(&app, &idp.grant, "", json!({"action":"login"})).await;

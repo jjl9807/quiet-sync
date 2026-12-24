@@ -154,7 +154,8 @@ pub struct SyncService {
     cleanup: Arc<Notify>,
     traffic: Arc<objects::Traffic>,
     buffers: Arc<Semaphore>,
-    locks: Arc<Mutex<HashMap<String, Weak<RwLock<()>>>>>,
+    snapshots: Arc<UserLocks<RwLock<()>>>,
+    collectors: Arc<UserLocks<tokio::sync::Mutex<()>>>,
     stop: watch::Receiver<()>,
 }
 
@@ -170,7 +171,8 @@ impl SyncService {
             cleanup: Arc::default(),
             traffic: Arc::default(),
             buffers: Arc::new(Semaphore::new(8)),
-            locks: Arc::default(),
+            snapshots: Arc::default(),
+            collectors: Arc::default(),
             stop,
         }
     }
@@ -195,18 +197,27 @@ impl SyncService {
 
     // A reader holds this lock only while using a snapshot or materializing response bytes.
     fn gc_lock(&self, user: &str) -> Arc<RwLock<()>> {
-        let mut locks = self.locks.lock().unwrap();
-        if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
-            return lock;
-        }
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        let lock = Arc::new(RwLock::new(()));
-        locks.insert(user.to_owned(), Arc::downgrade(&lock));
-        lock
+        self.snapshots.get(user)
     }
 
     pub async fn maintain(&self) {
         tokio::join!(export::run(self), lifecycle::run(self));
+    }
+}
+
+#[derive(Default)]
+struct UserLocks<T>(Mutex<HashMap<String, Weak<T>>>);
+
+impl<T: Default> UserLocks<T> {
+    fn get(&self, user: &str) -> Arc<T> {
+        let mut locks = self.0.lock().unwrap();
+        if let Some(lock) = locks.get(user).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(T::default());
+        locks.insert(user.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 }
 

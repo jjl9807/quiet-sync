@@ -15,6 +15,63 @@ async fn expire_protection(s: &Server, owner: &str) {
     .unwrap();
 }
 
+pub(super) async fn collect_shared(
+    s: &Server,
+    device: &Device,
+    first: &Object,
+    tip: &Object,
+    billed: &Value,
+) {
+    let id = "writer";
+    let mirror = device
+        .post("libraries", json!({"name":"Mirror","format":6}), 201)
+        .await;
+    let path = format!("libraries/{}", mirror["id"].as_str().unwrap());
+    let head = format!("{path}/head");
+    device
+        .post(&head, json!({"expect":null,"commit":first.sha}), 200)
+        .await;
+    device
+        .post(&head, json!({"expect":first.sha,"commit":tip.sha}), 200)
+        .await;
+    assert_eq!(device.get("me").await["usage"], *billed);
+    json_reply(device.request(Method::DELETE, &path), 200).await;
+    let purged = device.post(&format!("{path}/purge"), json!({}), 200).await;
+    assert_eq!(purged["usage"], *billed);
+
+    // The invalid commit and tree plus the losing commit, tree and blob are the only collectible objects.
+    expire_protection(s, id).await;
+    let fresh = object("blob", b"next upload");
+    let upload = device
+        .request(Method::POST, "objects/upload")
+        .body(fresh.frame);
+    let (left, right, _) = tokio::join!(
+        s.sync.collect(Some(id), false),
+        s.sync.collect(Some(id), false),
+        json_reply(upload, 200)
+    );
+    let mut reports = [left.unwrap(), right.unwrap()];
+    reports.sort_by_key(|r| r["objects"].as_u64().unwrap());
+    assert_eq!(reports[0]["objects"], 0);
+    assert_eq!(reports[0]["bytes"], 0);
+    assert_eq!(reports[1]["objects"], 5);
+    assert_eq!(reports[1]["bytes"], billed["pending"]);
+    assert_eq!(s.sync.collect(Some(id), true).await.unwrap()["objects"], 0);
+    let after = device.get("me").await["usage"].clone();
+    assert_eq!(after["current"], billed["current"]);
+    assert_eq!(after["pending"], fresh.size);
+    assert_eq!(
+        after["history"],
+        billed["history"].as_u64().unwrap() - billed["pending"].as_u64().unwrap()
+            + fresh.size as u64
+    );
+    let read = device.request(Method::GET, &format!("objects/{}", fresh.sha));
+    assert_eq!(
+        &response(read, 200).await.bytes().await.unwrap()[..],
+        b"next upload"
+    );
+}
+
 pub(super) async fn exercise(s: &Server) {
     let id = "lifecycle";
     let device = s.pair(&s.account(id).await, "Laptop").await;
@@ -26,14 +83,17 @@ pub(super) async fn exercise(s: &Server) {
     )
     .await;
     let quota = |value| s.auth.quota(id, Some(value));
-    quota("0B").await.unwrap();
     let pending = object("blob", b"unused");
     let upload = || {
         device
             .request(Method::POST, "objects/upload")
             .body(pending.frame.clone())
     };
-    json_reply(upload(), 413).await;
+    quota("0B").await.unwrap();
+    assert_eq!(
+        json_reply(upload(), 413).await["error"]["code"],
+        "quota_exceeded"
+    );
     quota("unlimited").await.unwrap();
     quota("inherit").await.unwrap();
     quota("1GiB").await.unwrap();
@@ -90,11 +150,24 @@ pub(super) async fn exercise(s: &Server) {
     assert_eq!(copies["items"][0]["group"], blob.sha);
     let empty = object("tree", b"[]");
     let second = commit(&empty, Some(&first.sha), "Laptop");
-    json_reply(
-        publish().body(push(&second, Some(&first.sha), &[&empty, &second])),
-        200,
-    )
-    .await;
+    let advance = || publish().body(push(&second, Some(&first.sha), &[&empty, &second]));
+    let limited = quota("0B").await.unwrap();
+    assert_eq!(
+        json_reply(advance(), 413).await["error"]["code"],
+        "quota_exceeded"
+    );
+    assert_eq!(s.auth.quota(id, None).await.unwrap(), limited);
+    assert_eq!(
+        device.get(&format!("{path}/head")).await,
+        json!({"seq":1,"commit":first.sha})
+    );
+    let read = device.request(Method::GET, &format!("objects/{}", blob.sha));
+    assert_eq!(
+        &response(read, 200).await.bytes().await.unwrap()[..],
+        b"same"
+    );
+    quota("1GiB").await.unwrap();
+    json_reply(advance(), 200).await;
     assert_eq!(
         device.get(&format!("{path}/log?before=2")).await["commits"][0]["commit"],
         first.sha

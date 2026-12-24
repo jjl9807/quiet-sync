@@ -146,6 +146,15 @@ cargo test --workspace --locked
 
 Cargo reuses installed dependencies in `web/node_modules` when current. Otherwise it installs the locked dependencies in its own build directory. For live UI editing, set `server.public_url` to `http://127.0.0.1:5173`, keep `server.listen` at `127.0.0.1:8080`, start the server and run `npm --prefix web run dev -- --host 127.0.0.1 --strictPort`. Open the port 5173 URL so the browser origin matches the configuration.
 
+On Linux, the [Quiet interoperability test](tests/quiet.mjs) runs two unmodified Quiet 0.2.16 clients with separate home directories, session buses and keyrings. It interrupts the server during an upload and after a commit, then checks file contents, usage and account isolation. Install `quiet`, `dbus-daemon`, `gdbus` and `gnome-keyring-daemon` on your `PATH`.
+
+```sh
+cargo build --release --locked --bin quiet-sync
+node --test tests/quiet.mjs
+```
+
+The test uses temporary SQLite and filesystem storage by default. To test other backends, set `QUIET_SYNC_TEST_BACKENDS` to a TOML file containing only database and storage settings. Use a fresh disposable database and bucket prefix for each run. Remote test data remains after the test exits.
+
 Run the browser tests against the embedded app. Each test launches a server with a temporary instance directory and a loopback port. Set `QUIET_SYNC_BIN` to test another binary or `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use an installed Chrome executable and skip the browser download.
 
 ```sh
@@ -163,7 +172,7 @@ QUIET_SYNC_TEST_POSTGRES="$TEST_AUTH_DATABASE_URL" cargo test --locked --lib aut
 QUIET_SYNC_TEST_POSTGRES="$TEST_AUTH_DATABASE_URL" cargo test --locked --test auth postgres -- --ignored --exact
 QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib storage::tests::s3_round_trip -- --ignored
 QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib s3_redelivery -- --ignored
-QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib s3_purge -- --ignored
+QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib s3_purge -- --ignored --test-threads=1
 QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib multipart_round_trip -- --ignored
 QUIET_SYNC_TEST_CONFIG="$TEST_BACKEND_CONFIG" cargo test --locked --bin quiet-sync configured_backends_survive_restart -- --ignored
 QUIET_SYNC_TEST_CONFIG="$TEST_BACKEND_CONFIG" cargo test --locked --test sync configured -- --ignored --exact

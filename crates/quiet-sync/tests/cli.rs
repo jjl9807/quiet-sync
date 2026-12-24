@@ -178,6 +178,89 @@ fn offline_migrations_are_repeatable_and_leave_the_object_store_untouched() {
     }
 }
 
+#[tokio::test]
+async fn failed_upgrade_rolls_back_before_storage() -> Result<(), Box<dyn std::error::Error>> {
+    use toasty::{
+        Db,
+        migration::{MigrationFile, MigrationSet},
+        sql,
+    };
+    use toasty_driver_sqlite::Sqlite;
+
+    const INITIAL: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+        1,
+        "0001_initial.sql",
+        include_str!("../migrations/0001_initial.sql"),
+    )]);
+    let dir = tempdir()?;
+    // No S3 service can listen on port zero. Only a successful upgrade should reach it.
+    fs::write(
+        dir.path().join("config.toml"),
+        r#"
+        server.public_url = "http://localhost"
+        [storage]
+        backend = "s3"
+        endpoint = "http://127.0.0.1:0"
+        region = "us-east-1"
+        bucket = "quiet-sync"
+        access_key_id = "private-key"
+        secret_access_key = "private-secret"
+        path_style = true
+        "#,
+    )?;
+    let data = dir.path().join("data");
+    fs::create_dir(&data)?;
+    let mut db = Db::builder()
+        .build(Sqlite::open(data.join("quiet-sync.sqlite3")))
+        .await?;
+    INITIAL.apply(&db).await?;
+    // The second ALTER in 0002 must fail after the first has added upload_hour.
+    sql::statement("ALTER TABLE users ADD COLUMN upload_bytes BIGINT")
+        .exec(&mut db)
+        .await?;
+    sql::statement(
+        "INSERT INTO users (user_id, used_bytes, upload_bytes) VALUES ('alice', 123, 91)",
+    )
+    .exec(&mut db)
+    .await?;
+    let fails = |command: &str, reason: &str| {
+        let output = cli(dir.path())
+            .env("NO_PROXY", "*")
+            .arg(command)
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(!error.contains("Serving quiet-sync") && !error.contains("private-"));
+        assert!(error.contains(reason), "{error}");
+    };
+    for command in ["serve", "migrate"] {
+        fails(command, "failed to apply embedded database migrations");
+        let rows = sql::query(
+            "SELECT used_bytes, upload_bytes,
+            (SELECT COUNT(*) FROM pragma_table_info('users') WHERE name='upload_hour'),
+            (SELECT COUNT(*) FROM __toasty_migrations) FROM users WHERE user_id='alice'",
+        )
+        .exec(&mut db)
+        .await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], (123_i64, 91_i64, 0_i64, 1_i64));
+    }
+
+    sql::statement("ALTER TABLE users RENAME COLUMN upload_bytes TO legacy_bytes")
+        .exec(&mut db)
+        .await?;
+    fails("serve", "object storage operation failed");
+    let rows = sql::query(
+        "SELECT used_bytes, legacy_bytes, upload_hour, upload_bytes FROM users WHERE user_id='alice'",
+    ).exec(&mut db).await?;
+    assert_eq!(rows[0], (123_i64, 91_i64, 0_i64, 0_i64));
+    let retry = cli(dir.path()).arg("migrate").output()?;
+    assert!(retry.status.success());
+    assert!(String::from_utf8(retry.stdout)?.contains("applied: 0, skipped: 2"));
+    Ok(())
+}
+
 #[test]
 fn an_unreadable_database_stops_startup_before_storage_or_listeners() {
     let dir = tempdir().unwrap();
