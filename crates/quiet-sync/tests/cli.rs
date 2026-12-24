@@ -1,0 +1,159 @@
+use std::{fs, path::Path, process::Command};
+
+use quiet_sync::config::LOCK_FILE;
+use tempfile::tempdir;
+
+fn cli(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_quiet-sync"));
+    command.current_dir(dir);
+    command
+}
+
+#[test]
+fn help_and_version_work_without_a_config_file() {
+    let dir = tempdir().unwrap();
+    for flag in ["--help", "--version"] {
+        let output = cli(dir.path()).arg(flag).output().unwrap();
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("quiet-sync")
+        );
+    }
+    let missing = cli(dir.path()).arg("check-config").output().unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8(missing.stderr)
+            .unwrap()
+            .contains("config.toml")
+    );
+}
+
+#[test]
+fn check_config_accepts_the_example_and_does_not_create_data() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        include_str!("../../../config.example.toml"),
+    )
+    .unwrap();
+    let checked = cli(dir.path()).arg("check-config").output().unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    assert!(!dir.path().join("data").exists());
+}
+
+#[test]
+fn invalid_configuration_fails_before_startup_and_never_echoes_values() {
+    let dir = tempdir().unwrap();
+    for (input, field) in [
+        (
+            "server.public_url = 'https://host/private-secret'",
+            "server.public_url",
+        ),
+        (
+            "server.public_url = 'https://private-secret@host'",
+            "server.public_url",
+        ),
+        (
+            "server.public_url = 'http://example.org'",
+            "server.public_url",
+        ),
+        (
+            "server.public_url = 'https://host/a/..'",
+            "server.public_url",
+        ),
+        (
+            "server.public_url = 'https://host'\nserver.public_url = 'private-secret'",
+            "config.toml:2:",
+        ),
+        (
+            "server.public_url = 'https://host'\nobservability.log_format = '${FORMAT}'",
+            "observability.log_format",
+        ),
+    ] {
+        fs::write(dir.path().join("config.toml"), input).unwrap();
+        let result = cli(dir.path())
+            .env("FORMAT", "private-secret")
+            .arg("serve")
+            .output()
+            .unwrap();
+        let errors = String::from_utf8(result.stderr).unwrap();
+        assert!(!result.status.success() && result.stdout.is_empty());
+        assert!(
+            errors.contains(field) && !errors.contains("private-secret"),
+            "{errors}"
+        );
+        assert!(!dir.path().join("data").exists());
+    }
+}
+
+#[test]
+fn missing_credentials_and_ignored_registration_are_reported_safely() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("custom.toml");
+    fs::write(
+        &file,
+        r#"
+        [server]
+        public_url = "http://[::1]:8080"
+        [auth.password]
+        enabled = false
+        allow_registration = true
+        [[auth.providers]]
+        type = "oidc"
+        name = "Work"
+        issuer = "https://id.example.org"
+        client_id = "quiet"
+        client_secret = "${CLIENT_SECRET}"
+        [observability]
+        log_format = "json"
+        log_level = "error"
+    "#,
+    )
+    .unwrap();
+    let mut command = cli(dir.path());
+    command
+        .args(["check-config", "--config", "custom.toml"])
+        .env_remove("CLIENT_SECRET");
+    let missing = command.output().unwrap();
+    assert!(!missing.status.success());
+    let error = String::from_utf8(missing.stderr).unwrap();
+    assert!(error.contains("auth.providers[0].client_secret") && error.contains("CLIENT_SECRET"));
+    let checked = command
+        .env("CLIENT_SECRET", "private-secret\"\n${OTHER}")
+        .env_remove("OTHER")
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    let event: serde_json::Value = serde_json::from_slice(&checked.stderr).unwrap();
+    assert_eq!(event["level"], "WARN");
+    assert!(event.to_string().contains("allow_registration"));
+    assert!(!event.to_string().contains("private-secret"));
+}
+
+#[test]
+fn configuration_checks_work_while_the_instance_lock_is_held() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    fs::write(&path, "server.public_url = 'http://localhost:8080'").unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let lock = fs::File::create(data.join(LOCK_FILE)).unwrap();
+    lock.try_lock().unwrap();
+    assert!(
+        cli(dir.path())
+            .arg("check-config")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let duplicate = cli(dir.path()).output().unwrap();
+    assert!(!duplicate.status.success());
+    assert!(
+        String::from_utf8(duplicate.stderr)
+            .unwrap()
+            .contains("another instance")
+    );
+}

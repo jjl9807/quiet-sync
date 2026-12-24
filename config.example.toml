@@ -1,0 +1,101 @@
+# Copy this file to config.toml. Only server.public_url is required.
+[server]
+# Use the public HTTPS origin in production. HTTP is allowed on loopback for development.
+public_url = "http://127.0.0.1:8080"
+listen = "127.0.0.1:8080"
+# Relative to this file. Each running instance needs its own directory.
+data_dir = "./data"
+# Use [] to disable cross-origin browser access. Wildcards are not supported.
+allowed_origins = ["https://app.quiet.md"]
+# List individual proxy IPs or CIDR networks.
+trusted_proxies = []
+
+[database]
+backend = "sqlite"
+pool_size = 4
+# Relative to server.data_dir. Keep this file outside the object store.
+path = "quiet-sync.sqlite3"
+# For PostgreSQL, replace backend and path with the following two settings.
+# backend = "postgresql"
+# url = "${DATABASE_URL}"
+
+[storage]
+backend = "fs"
+# Relative to server.data_dir.
+root = "store"
+# For S3, replace backend and root with the following settings.
+# backend = "s3"
+# endpoint = "https://s3.example.com"
+# region = "us-east-1"
+# bucket = "quiet-sync"
+# access_key_id = "${S3_ACCESS_KEY_ID}"
+# secret_access_key = "${S3_SECRET_ACCESS_KEY}"
+# session_token = "${S3_SESSION_TOKEN}" # Only for temporary credentials.
+# prefix = "quiet-sync/"
+# path_style = true
+
+[auth]
+web_session_hours = 168
+device_idle_days = 90
+pair_code_minutes = 10
+
+[auth.password]
+# Keep at least one login method enabled.
+enabled = true
+allow_registration = false
+
+# Use a stable provider ID even if the display name changes.
+# [[auth.providers]]
+# type = "oidc"
+# id = "work"
+# name = "Work"
+# issuer = "https://id.example.com"
+# client_id = "quiet"
+# client_secret = "${OIDC_CLIENT_SECRET}"
+# scopes = ["openid"]
+# provisioning = "auto_create"
+
+# [[auth.providers]]
+# type = "oauth2"
+# id = "team"
+# name = "Team Login"
+# client_id = "quiet"
+# client_secret = "${TEAM_CLIENT_SECRET}"
+# authorization_url = "https://login.example.org/authorize"
+# token_url = "https://login.example.org/token"
+# userinfo_url = "https://login.example.org/user"
+# user_id_pointer = "/id"
+# scopes = ["read:user"]
+# provisioning = "bind_only"
+
+[limits]
+# Use whole numbers with B, KB, MB, GB, TB, KiB, MiB, GiB or TiB. One GiB is the maximum file size.
+max_file_size = "1GiB"
+# Omit these settings to leave file counts and hourly uploads unlimited.
+# max_files_per_library = 100000
+# max_upload_per_hour = "500MB"
+
+[data]
+# Omit the quota for unlimited storage. "0B" blocks new bytes.
+# default_quota = "10GB"
+trash_days = 30
+upload_protection_hours = 24
+gc_interval_hours = 6
+max_export_size = "10GiB"
+export_ttl_hours = 24
+allow_account_deletion = true
+
+[data.history]
+mode = "forever"
+# With mode = "tiered", these cumulative age limits must increase strictly.
+# full_days = 7
+# hourly_until_days = 30
+# daily_until_days = 180
+# weekly_until_days = 365
+
+[observability]
+# Log levels range from error through warn, info, debug and trace. Formats are text and json.
+log_level = "info"
+log_format = "text"
+# Uncomment to serve Prometheus metrics on a separate listener.
+# metrics_listen = "127.0.0.1:9090"
