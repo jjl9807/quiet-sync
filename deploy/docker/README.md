@@ -49,6 +49,16 @@ docker ps --filter name=quiet-sync
 docker exec -it quiet-sync quiet-sync account create alice
 ```
 
+## Runtime and diagnostics
+
+The image uses BusyBox with glibc and includes the CA certificate bundle and `libgcc_s.so.1` from the Rust build stage. The health check uses BusyBox `wget` to probe `/ready` directly on the container's loopback interface.
+
+Only the runtime copy of `quiet-sync` is stripped. To keep the matching executable with symbols for profiling or crash analysis, export it alongside the image build from the same checkout and BuildKit cache. The export writes `target/docker-unstripped/quiet-sync` on the host.
+
+```sh
+docker build --target unstripped --output type=local,dest=target/docker-unstripped .
+```
+
 ## Configuration
 
 For a public deployment, set `QUIET_SYNC_PUBLIC_URL=https://sync.example.com` in the Compose `.env` file or pass it with `--env` before the image name in `docker run`. Replace the domain with the public origin used by your devices. Terminate TLS at a reverse proxy on the host, forward WebSocket upgrades and allow request bodies of at least 32 MiB + 64 KiB. The host port stays on loopback.
