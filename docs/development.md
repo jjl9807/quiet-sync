@@ -71,3 +71,13 @@ QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib multipart_rou
 QUIET_SYNC_TEST_CONFIG="$TEST_BACKEND_CONFIG" cargo test --locked --bin quiet-sync configured_backends_survive_restart -- --ignored
 QUIET_SYNC_TEST_CONFIG="$TEST_BACKEND_CONFIG" cargo test --locked --test sync configured -- --ignored --exact
 ```
+
+## Publish a release
+
+The [release workflow](../.github/workflows/release.yml) runs when you push a tag matching `v*.*.*`. The tag must be `v` followed by the exact Cargo version, such as `v0.1.0` or `v0.2.0-rc.1`, and must be a valid container tag. Update the workspace version and lockfile together. Check the [compatibility statement](../README.md#compatibility) before tagging.
+
+1. The build job compiles `quiet-sync` for `x86_64-unknown-linux-gnu`, strips and compresses it with Zstandard, and generates release notes from the tagged history using [git-cliff](../cliff.toml).
+2. The release job creates the GitHub Release with the notes, `quiet-sync-x86_64-unknown-linux-gnu.zst` and `SHA256SUMS`. Versions with a prerelease suffix become GitHub prereleases.
+3. The image job downloads the published archive, verifies the checksum and supplies the executable, CA certificates and GCC runtime to the [Dockerfile](../Dockerfile) through the `runtime-files` build context. It pushes the exact Git tag to GHCR. Only the latest stable release also gets `latest`.
+
+If image publication fails, rerun the failed job. It can rebuild the image from the existing release. On first publication, check the [package visibility](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#pushing-container-images). New GHCR packages are private by default.

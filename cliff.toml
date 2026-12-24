@@ -1,0 +1,41 @@
+[changelog]
+header = ""
+body = """
+{% set repo = "https://github.com/" ~ get_env(name="GITHUB_REPOSITORY", default="jjl9807/quiet-sync") %}\
+{% if version %}\
+[Installation]({{ repo }}/blob/{{ version }}/docs/deployment.md) · [Compatibility and limitations]({{ repo }}/blob/{{ version }}/README.md#compatibility)
+
+{% endif %}\
+## What's Changed
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim }}
+
+{% for commit in commits %}\
+- {% if commit.scope %}({{ commit.scope }}) {% endif %}\
+{% if commit.breaking %}[**breaking**] {% endif %}\
+{{ commit.message | split(pat="\n") | first | upper_first }} \
+([{{ commit.id | truncate(length=7, end="") }}]({{ repo }}/commit/{{ commit.id }}))
+{% endfor %}\
+{% endfor %}\
+{% if version and previous.version %}
+[Full changelog]({{ repo }}/compare/{{ previous.version }}...{{ version }})
+{% endif %}
+"""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+commit_parsers = [
+    { message = "^Initial commit$", skip = true },
+    { message = "^feat", group = "<!-- 0 -->Features" },
+    { message = "^fix", group = "<!-- 1 -->Bug fixes" },
+    { message = "^perf", group = "<!-- 2 -->Performance" },
+    { message = "^docs?", group = "<!-- 3 -->Documentation" },
+    { message = "^(build|chore|ci|refactor|style|test)", group = "<!-- 4 -->Maintenance" },
+    { message = "^revert", group = "<!-- 5 -->Reverts" },
+    { message = ".*", group = "<!-- 6 -->Other changes" },
+]
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+([+-].*)?$'
+use_branch_tags = true
+sort_commits = "oldest"

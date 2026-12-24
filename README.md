@@ -16,16 +16,16 @@ If you have a server address and an account, start in your browser and the Quiet
 
 ## Try it locally
 
-From the repository root, use Docker Compose to start the server and create your first account. Enter a password when prompted. Public registration is off by default.
+From the repository root, use Docker Compose to start the latest stable image from GHCR and create your first account. The published image targets Linux amd64. If the image is unavailable, [build it locally](deploy/docker/README.md#build-from-source).
 
 ```sh
-docker compose up --build --wait
+docker compose up --wait
 docker compose exec quiet-sync quiet-sync account create alice
 ```
 
-Open the [account center](http://127.0.0.1:8080/) on this computer, sign in as `alice` and [connect Quiet](#connect-quiet). Run `docker compose down` to stop the server and keep your data.
+Enter a password when prompted. Public registration is off by default. Open the [account center](http://127.0.0.1:8080/) on this computer, sign in as `alice` and [connect Quiet](#connect-quiet). Run `docker compose down` to stop the server and keep your data.
 
-The local address works only on this computer. Before pairing other devices, [set up an HTTPS address](docs/deployment.md#connect-other-devices) they can all reach.
+To pin a version or change the port, copy [.env.example](.env.example) to `.env` and [customize Compose](deploy/docker/README.md#customize-compose). Before pairing other devices, [set up an HTTPS address](docs/deployment.md#connect-other-devices) they can all reach.
 
 The default installation uses SQLite and local files. You can also use PostgreSQL for metadata, S3-compatible storage for files, or both.
 

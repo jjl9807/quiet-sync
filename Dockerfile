@@ -22,6 +22,11 @@ RUN install -D -m 0644 "$(gcc -print-file-name=libgcc_s.so.1)" /out/libgcc_s.so.
 FROM scratch AS unstripped
 COPY --from=build /usr/local/bin/quiet-sync /quiet-sync
 
+# Release builds supply these files with --build-context runtime-files=... and skip compilation.
+FROM scratch AS runtime-files
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /
+COPY --from=build /out/ /
+
 FROM busybox:1.37-glibc
 LABEL org.opencontainers.image.source="https://github.com/jjl9807/quiet-sync" \
       org.opencontainers.image.licenses="MIT"
@@ -32,9 +37,9 @@ RUN addgroup -g 10001 quiet-sync \
 WORKDIR /etc/quiet-sync
 COPY LICENSE /usr/share/doc/quiet-sync/LICENSE
 COPY deploy/docker/config.toml ./
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=build /out/libgcc_s.so.1 /lib/libgcc_s.so.1
-COPY --from=build /out/quiet-sync /usr/local/bin/quiet-sync
+COPY --from=runtime-files /ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=runtime-files /libgcc_s.so.1 /lib/libgcc_s.so.1
+COPY --from=runtime-files /quiet-sync /usr/local/bin/quiet-sync
 ENV QUIET_SYNC_PUBLIC_URL=http://127.0.0.1:8080
 USER 10001:10001
 RUN quiet-sync check-config

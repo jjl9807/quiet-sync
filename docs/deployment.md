@@ -6,9 +6,22 @@ For a first installation, use the default SQLite database and local file storage
 | --- | --- | --- |
 | Docker | [Docker Compose](../deploy/docker/README.md#docker-compose) or [docker run](../deploy/docker/README.md#docker-run) | A named volume mounted at `/var/lib/quiet-sync` |
 | Linux service | [Install with systemd](../deploy/systemd/README.md) | `/var/lib/quiet-sync` |
-| Standalone binary | [Build from source](#build-from-source) | `data/` beside `config.toml` by default |
+| Standalone binary | [Download a release](#download-a-release) or [build from source](#build-from-source) | `data/` beside `config.toml` by default |
 
 If the server will sync more than one computer, decide on an [HTTPS address](#connect-other-devices) before pairing. A pairing link tells Quiet which server address to keep using.
+
+## Download a release
+
+The [GitHub releases](https://github.com/jjl9807/quiet-sync/releases) provide a Linux x86_64 binary for glibc systems. Download `quiet-sync-x86_64-unknown-linux-gnu.zst` and `SHA256SUMS` from the same release into a new directory. Install `zstd` and verify the download before unpacking it.
+
+```sh
+sha256sum --check SHA256SUMS
+zstd -d quiet-sync-x86_64-unknown-linux-gnu.zst -o quiet-sync
+chmod 0755 quiet-sync
+./quiet-sync --version
+```
+
+For a new instance, save the [minimal configuration](configuration.md) as `config.toml` in that directory. Run `./quiet-sync check-config`, then `./quiet-sync account create alice` and `./quiet-sync serve`. For an existing installation, follow the [upgrade instructions](operations.md#upgrade-the-server).
 
 ## Build from source
 
@@ -34,7 +47,7 @@ At startup, the server locks the instance directory, applies migrations and chec
 
 A pairing link that starts with `http://127.0.0.1` points back to the device opening it. Give the server a hostname that all your devices can reach, such as `sync.example.com`, and use a TLS certificate they trust. HTTP is supported only for local use on loopback.
 
-1. Set the public address to `https://sync.example.com`. For the bundled Compose setup, put `QUIET_SYNC_PUBLIC_URL=https://sync.example.com` in the repository's `.env` file. For a standalone binary or systemd, edit `public_url` under `[server]` in `config.toml`.
+1. Set the public address to `https://sync.example.com`. For Compose, copy [.env.example](../.env.example) to `.env` if needed and set `QUIET_SYNC_PUBLIC_URL=https://sync.example.com`. For a standalone binary or systemd, edit `public_url` under `[server]` in `config.toml`.
 2. Terminate TLS at a reverse proxy. Forward the entire site, including WebSocket connections, to the HTTP listener. With the proxy on the same host, the examples use `http://127.0.0.1:8080`. Quiet connects at the domain root, so a path such as `/sync` will not work.
 3. Restart the service or run `docker compose up --force-recreate --wait` to apply changes. Open the HTTPS address on each computer and sign in. [Pair each device](usage.md#pair-quiet) with a fresh link from that address. If a computer is still connected to the old address, [disconnect it first](usage.md#switch-accounts-on-a-computer).
 

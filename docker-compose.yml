@@ -2,9 +2,7 @@ name: quiet-sync
 
 services:
   quiet-sync:
-    build: .
-    image: quiet-sync:local
-    pull_policy: never
+    image: ${QUIET_SYNC_IMAGE:-ghcr.io/jjl9807/quiet-sync:latest}
     restart: unless-stopped
     read_only: true
     cap_drop:
