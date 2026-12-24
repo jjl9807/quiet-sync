@@ -32,6 +32,7 @@ pub struct Server {
     http: Client,
     pub db: Database,
     pub auth: AuthService,
+    pub sync: SyncService,
     _shutdown: watch::Sender<()>,
 }
 
@@ -46,6 +47,8 @@ impl Server {
         let (shutdown, mut stop) = watch::channel(());
         let sync = SyncService::new(auth.clone(), store, stop.clone());
         let app = auth::routes(auth.clone()).merge(sync.routes());
+        let maintenance = sync.clone();
+        tokio::spawn(async move { maintenance.maintain().await });
         tokio::spawn(async move {
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
@@ -64,8 +67,16 @@ impl Server {
             http,
             db,
             auth,
+            sync,
             _shutdown: shutdown,
         }
+    }
+
+    pub fn web(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("http://{}/api/{path}", self.addr))
+            .header("origin", "http://localhost")
+            .header("x-quiet-sync", "1")
     }
 
     pub async fn account(&self, id: &str) -> String {

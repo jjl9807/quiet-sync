@@ -33,9 +33,8 @@ enum Command {
     CheckConfig,
     /// Apply embedded metadata migrations while the server is stopped.
     Migrate,
-    /// Manage accounts on this instance.
-    #[command(subcommand)]
-    Account(admin::Command),
+    #[command(flatten)]
+    Operator(admin::Operation),
 }
 
 fn init_logging(settings: &Observability) {
@@ -78,7 +77,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::Migrate => server::migrate(&config),
-        Command::Account(command) => admin::run(config, command),
+        Command::Operator(command) => admin::run(config, command),
         Command::Serve => server::run(config),
     };
     if let Err(error) = result {

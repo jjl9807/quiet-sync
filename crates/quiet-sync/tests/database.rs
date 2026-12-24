@@ -73,10 +73,7 @@ async fn exercise(config: &config::Database) -> Result<(), Box<dyn Error>> {
     assert!(initial.applied() > 0);
     assert_eq!(initial.skipped(), 0);
     db.write(None, async |tx| seed(tx).await).await?;
-    assert!(matches!(
-        db.startup_sample().await,
-        Err(DatabaseError::RecoveryRequired)
-    ));
+    assert_eq!(db.startup_sample().await?.unwrap().state, "ready");
     cancelled_write(&db).await?;
     let missing = db.write(Some("missing"), async |_| Ok(())).await;
     assert!(matches!(missing, Err(DatabaseError::MissingUser)));

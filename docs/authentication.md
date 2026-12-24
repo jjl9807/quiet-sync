@@ -41,7 +41,7 @@ Web logout leaves the new device session active. A one-time link expires after t
 
 ## Web requests
 
-Send JSON with `Content-Type: application/json`. Every write requires `Origin` matching the configured public origin and `X-Quiet-Sync: 1`. Keep the HTTP-only session cookie set by login, registration or the external callback. HTTPS deployments use `__Host-quiet_session`. Loopback HTTP uses `quiet_session`.
+Send JSON with `Content-Type: application/json`. Every `/api` write requires `Origin` matching the configured public origin and `X-Quiet-Sync: 1`. Keep the HTTP-only session cookie set by login, registration or the external callback. HTTPS deployments use `__Host-quiet_session`. Loopback HTTP uses `quiet_session`.
 
 | Method and path | Request or result |
 | --- | --- |
@@ -49,7 +49,7 @@ Send JSON with `Content-Type: application/json`. Every write requires `Origin` m
 | `POST /api/auth/register` | `username`, `password` and optional `email`. Creates a session if public registration is enabled. |
 | `POST /api/auth/login` | Case-sensitive `username` and `password` |
 | `POST /api/auth/logout` | Ends this web session |
-| `GET /api/account` | Profile, username, enabled external identities and personal key rotation time |
+| `GET /api/account` | Profile, username, enabled external identities and personal key rotation time and `allow_account_deletion` |
 | `PATCH /api/account` | Update `name`, `email` or `picture`. Use an empty string to clear a field. Pictures require HTTPS URLs. |
 | `POST /api/account/password` | `old_password` and `new_password`. A change or CLI reset revokes all web sessions. |
 | `POST /api/auth/reauth` | Current `password` and one `operation` from the table below |
@@ -57,6 +57,14 @@ Send JSON with `Content-Type: application/json`. Every write requires `Origin` m
 | `DELETE /api/sessions/{id}` | Revoke one device session |
 | `DELETE /api/devices/{id}` | Revoke all sessions for one device |
 | `DELETE /api/devices` | Revoke all devices for this account |
+| `GET /api/space` | Account usage and per-library storage summaries |
+| `GET /api/libraries` | Active libraries. Pass `?deleted=1` to list recoverable libraries. |
+| `DELETE /api/libraries/{id}` | Move a library to the trash |
+| `POST /api/libraries/{id}/undelete` | Restore a trashed library before its purge deadline |
+| `POST /api/libraries/{id}/purge` | Permanently remove a trashed library |
+| `POST /api/exports` | Start an [export](#download-an-export) or reuse the current job |
+| `GET /api/exports` | Recent export jobs |
+| `GET /api/exports/{id}` | Job details and a fresh download link when ready |
 
 Reauthentication approves one operation for the current session for up to five minutes. A new approval replaces the earlier one. Pending approvals and external authorization flows expire on restart.
 
@@ -66,6 +74,15 @@ Reauthentication approves one operation for the current session for up to five m
 | `rotate_key` | `POST /api/pair/key` issues or replaces the personal key, invalidates outstanding codes and returns `key`, `link` and `qr_svg` once. Existing devices stay connected. |
 | `bind` | `POST /api/auth/start/{provider}` with `{"action":"bind"}` starts linking a new identity to this account. |
 | `unbind` | `DELETE /api/account/identities` takes `provider` and `subject`. The account must retain an enabled login method. |
+| `delete_account` | `DELETE /api/account` with `{"confirm":true}` revokes all access and queues permanent deletion when enabled. Device tokens cannot authorize this operation. |
+
+## Download an export
+
+Send `{"history":true}` to `POST /api/exports` or use `false` for the current files only. An optional `tz_offset` gives the local offset from UTC in minutes. A successful response returns HTTP 202 and a job ID. The server captures the names and versions of active libraries when the job starts. History includes added and changed files between retained versions. Each archive has a separate size limit of `data.max_export_size` and expires `data.export_ttl_hours` after completion.
+
+Poll `GET /api/exports/{id}` until the status changes from `running`. When ready, open the returned `url` in the owner's signed-in browser. Each new detail request replaces the previous link. Quiet devices use `/v1/me/export` and `/v1/me/export/{id}` for the same jobs.
+
+The initial link redirects to `/exports/download` and sets a ten-minute browser cookie. Opening the link does not consume it. The owner confirms the download with a same-origin form containing a one-time value bound to the web session. Only the first successful POST can download the ZIP. Request a fresh link if the transfer is interrupted. Exclude paths under `/v1/exports/` from proxy logs.
 
 ## External authorization
 

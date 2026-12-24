@@ -1,6 +1,7 @@
 //! Drive Protocol 4 over real HTTP and WebSocket connections on all backend combinations.
 
 mod client;
+mod data;
 
 use std::fs;
 
@@ -72,6 +73,7 @@ fn decode(bytes: &[u8]) -> (Value, &[u8]) {
 
 async fn exercise(mut config: Config) {
     config.limits.max_upload_per_hour = Some(1 << 30);
+    config.data.allow_account_deletion = true;
     let server = Server::start(config).await;
     let key = server.account("writer").await;
     let a = server.pair(&key, "A").await;
@@ -295,6 +297,7 @@ async fn exercise(mut config: Config) {
     let mut independent = other.open(&other_path, true).await;
     assert_eq!(text(&mut independent).await["seq"], 0);
     check_sessions(&server, &path, &key, &a, &b).await;
+    data::exercise(&server).await;
     independent
         .send(Message::Text(r#"{"type":"ping"}"#.into()))
         .await

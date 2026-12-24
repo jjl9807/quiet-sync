@@ -2,7 +2,10 @@
 
 use quiet_sync::{
     auth::{self, AuthService, Identity},
-    config::Config,
+    config::{Config, DatabaseBackend},
+    db::Database,
+    storage::ObjectStore,
+    sync::SyncService,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +16,22 @@ use std::{
 use tokio::sync::watch;
 
 use crate::server::{lock_instance, open_database};
+
+#[derive(clap::Subcommand, Serialize, Deserialize)]
+pub enum Operation {
+    /// Manage accounts on this instance.
+    #[command(subcommand)]
+    Account(Command),
+    /// Collect unreachable objects after their protection period.
+    Gc {
+        /// Restrict collection to one account.
+        #[arg(long)]
+        user: Option<String>,
+        /// Report eligible objects and bytes without marking or deleting them.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
 
 #[derive(clap::Subcommand, Serialize, Deserialize)]
 pub enum Command {
@@ -42,6 +61,18 @@ pub enum Command {
     Disable { user_id: String },
     /// Re-enable login without restoring revoked credentials.
     Enable { user_id: String },
+    /// Show or change an account's quota. Use inherit, unlimited or a size such as 10GiB.
+    Quota {
+        user_id: String,
+        value: Option<String>,
+    },
+    /// Revoke access and permanently remove account data after upload protections expire.
+    Delete {
+        user_id: String,
+        /// Confirm permanent account deletion.
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     /// Bind a stable identity using the configured provider ID and external subject.
     Bind {
         user_id: String,
@@ -72,9 +103,43 @@ fn password() -> io::Result<String> {
     Ok(input)
 }
 
-impl Command {
-    async fn execute(self, service: &AuthService) -> auth::Result<Value> {
+impl Operation {
+    async fn execute(
+        self,
+        service: &AuthService,
+        sync: Option<&SyncService>,
+    ) -> auth::Result<Value> {
         match self {
+            Self::Gc { user, dry_run } => {
+                sync.ok_or(auth::Error::Unavailable)?
+                    .collect(user.as_deref(), dry_run)
+                    .await
+            }
+            Self::Account(command) => command.execute(service, sync).await,
+        }
+    }
+}
+
+impl Command {
+    async fn execute(
+        self,
+        service: &AuthService,
+        sync: Option<&SyncService>,
+    ) -> auth::Result<Value> {
+        match self {
+            Self::Quota { user_id, value } => {
+                return service.quota(&user_id, value.as_deref()).await;
+            }
+            Self::Delete {
+                user_id,
+                confirm: true,
+            } => {
+                return sync
+                    .ok_or(auth::Error::Unavailable)?
+                    .delete_user(&user_id)
+                    .await;
+            }
+            Self::Delete { confirm: false, .. } => return Err(auth::Error::Invalid),
             Self::List => return service.list_accounts().await,
             Self::Create {
                 username,
@@ -107,23 +172,54 @@ impl Command {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn run(config: Config, mut command: Command) -> io::Result<()> {
+pub async fn run(config: Config, mut command: Operation) -> io::Result<()> {
     match &mut command {
-        Command::Create {
+        Operation::Account(Command::Create {
             password: value,
             external_only: false,
             ..
-        } => *value = Some(password()?),
-        Command::ResetPassword {
+        }) => *value = Some(password()?),
+        Operation::Account(Command::ResetPassword {
             password: value, ..
-        } => *value = password()?,
+        }) => *value = password()?,
         _ => {}
+    }
+    if matches!(command, Operation::Gc { dry_run: true, .. })
+        && let DatabaseBackend::Sqlite { path } = &config.database.backend
+        && !path.is_file()
+    {
+        return Err(io::Error::other("no database to inspect"));
     }
     let result = match lock_instance(&config.server.data_dir) {
         Ok(_lock) => {
-            let (db, _) = open_database(&config).await?;
-            let service = AuthService::new(db, config.into());
-            command.execute(&service).await
+            if let Operation::Gc {
+                dry_run: true,
+                user,
+            } = &command
+            {
+                let db = Database::open(&config.database)
+                    .await
+                    .map_err(io::Error::other)?;
+                quiet_sync::sync::preview_gc(&db, user.as_deref()).await
+            } else {
+                let db = open_database(&config).await?.0;
+                let store = if matches!(
+                    command,
+                    Operation::Gc { .. } | Operation::Account(Command::Delete { .. })
+                ) {
+                    let store = ObjectStore::open(&config.storage)
+                        .await
+                        .map_err(io::Error::other)?;
+                    crate::server::verify_store(&db, &store).await?;
+                    Some(store)
+                } else {
+                    None
+                };
+                let service = AuthService::new(db, config.into());
+                let (_stop, rx) = watch::channel(());
+                let sync = store.map(|store| SyncService::new(service.clone(), store, rx));
+                command.execute(&service, sync.as_ref()).await
+            }
         }
         #[cfg(unix)]
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -199,6 +295,7 @@ mod local {
         pub async fn serve(
             self,
             service: AuthService,
+            sync: SyncService,
             mut stop: watch::Receiver<()>,
         ) -> io::Result<()> {
             loop {
@@ -207,13 +304,17 @@ mod local {
                     socket = self.listener.accept() => socket?.0,
                 };
                 // Serialize local operations and finish an accepted mutation before releasing the lock.
-                if Self::handle(socket, &service).await.is_err() {
+                if Self::handle(socket, &service, &sync).await.is_err() {
                     tracing::warn!("Local command channel closed before completing the request");
                 }
             }
         }
 
-        async fn handle(mut socket: UnixStream, service: &AuthService) -> io::Result<()> {
+        async fn handle(
+            mut socket: UnixStream,
+            service: &AuthService,
+            sync: &SyncService,
+        ) -> io::Result<()> {
             check_peer(&socket)?;
             let mut data = Vec::new();
             timeout(
@@ -224,9 +325,9 @@ mod local {
             if data.len() as u64 > MAX_REQUEST {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            let command: Command =
+            let command: Operation =
                 serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData)?;
-            let response = serde_json::to_vec(&command.execute(service).await)?;
+            let response = serde_json::to_vec(&command.execute(service, Some(sync)).await)?;
             timeout(Duration::from_secs(5), socket.write_all(&response)).await??;
             Ok(())
         }
@@ -242,7 +343,7 @@ mod local {
         }
     }
 
-    pub async fn request(dir: &Path, command: Command) -> io::Result<auth::Result<Value>> {
+    pub async fn request(dir: &Path, command: Operation) -> io::Result<auth::Result<Value>> {
         let mut stream = UnixStream::connect(dir.join(ADMIN_SOCKET))
             .await
             .map_err(|_| {
@@ -275,6 +376,7 @@ mod local {
             let data = config.server.data_dir.clone();
             let _lock = lock_instance(&data).unwrap();
             let (db, _) = open_database(&config).await.unwrap();
+            let store = ObjectStore::open(&config.storage).await.unwrap();
             let service = AuthService::new(db, config.into());
             let channel = Channel::bind(&data).unwrap();
             let path = data.join(ADMIN_SOCKET);
@@ -288,17 +390,38 @@ mod local {
                     email: None,
                     password: None,
                 };
-                let result = request(&data, create).await.unwrap().unwrap();
-                let id = result["user_id"].as_str().unwrap().to_owned();
-                request(&data, Command::Disable { user_id: id })
+                let result = request(&data, Operation::Account(create))
                     .await
                     .unwrap()
                     .unwrap();
-                let listed = request(&data, Command::List).await.unwrap().unwrap();
+                let id = result["user_id"].as_str().unwrap().to_owned();
+                let override_quota = Command::Quota {
+                    user_id: id.clone(),
+                    value: Some("1MiB".into()),
+                };
+                let result = request(&data, Operation::Account(override_quota))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result["quota_bytes"], 1 << 20);
+                let gc = Operation::Gc {
+                    user: Some(id.clone()),
+                    dry_run: true,
+                };
+                assert_eq!(request(&data, gc).await.unwrap().unwrap()["objects"], 0);
+                request(&data, Operation::Account(Command::Disable { user_id: id }))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let listed = request(&data, Operation::Account(Command::List))
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(listed[0]["state"], "disabled");
                 drop(stop);
             };
-            let (served, ()) = tokio::join!(channel.serve(service, rx), invoke);
+            let sync = SyncService::new(service.clone(), store, rx.clone());
+            let (served, ()) = tokio::join!(channel.serve(service, sync, rx), invoke);
             served.unwrap();
             assert!(!path.exists());
             fs::write(&path, "existing file").unwrap();
@@ -316,7 +439,12 @@ impl Channel {
     pub fn bind(_: &Path) -> io::Result<Self> {
         Ok(Self)
     }
-    pub async fn serve(self, _: AuthService, _: watch::Receiver<()>) -> io::Result<()> {
+    pub async fn serve(
+        self,
+        _: AuthService,
+        _: SyncService,
+        _: watch::Receiver<()>,
+    ) -> io::Result<()> {
         Ok(())
     }
 }

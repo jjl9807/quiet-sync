@@ -37,6 +37,15 @@ struct Room {
     devices: HashMap<String, usize>,
     peers: watch::Sender<usize>,
     latest: watch::Sender<Option<Publication>>,
+    state: watch::Sender<(i64, StateChange)>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum StateChange {
+    #[default]
+    Active,
+    Trashed,
+    Purged,
 }
 
 #[derive(Clone)]
@@ -52,6 +61,7 @@ struct Subscription {
     device: String,
     peers: watch::Receiver<usize>,
     latest: watch::Receiver<Option<Publication>>,
+    state: watch::Receiver<(i64, StateChange)>,
 }
 
 impl Hub {
@@ -69,7 +79,22 @@ impl Hub {
             device,
             peers: room.peers.subscribe(),
             latest: room.latest.subscribe(),
+            state: room.state.subscribe(),
         })
+    }
+
+    pub(super) fn change(&self, user: &str, id: &str, rev: i64, state: StateChange) {
+        let rooms = self.rooms.lock().unwrap();
+        if let Some(room) = rooms.get(&(user.to_owned(), id.to_owned())) {
+            // Notifications can resume on a different task after a later transition has committed.
+            room.state.send_if_modified(|previous| {
+                if previous.0 >= rev {
+                    return false;
+                }
+                *previous = (rev, state);
+                true
+            });
+        }
     }
 
     pub(super) fn publish(&self, p: &Principal, id: &str, from: Option<String>, head: Head) {
@@ -248,7 +273,55 @@ async fn send(socket: &mut WebSocket, message: Message) -> Result<()> {
         .map_err(|_| Error::Unavailable)
 }
 
+// Tungstenite answers control frames automatically. The web client sends JSON heartbeats.
+async fn heartbeat(socket: &mut WebSocket) -> Option<Message> {
+    while let Some(Ok(message)) = socket.recv().await {
+        match message {
+            Message::Close(_) => break,
+            Message::Text(t)
+                if serde_json::from_str::<Value>(&t).is_ok_and(|v| v["type"] == "ping") =>
+            {
+                return Some(Message::Text(r#"{"type":"pong"}"#.into()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 async fn relay(
+    s: &SyncService,
+    p: &Principal,
+    id: &str,
+    options: &Options,
+    sub: &mut Subscription,
+    socket: &mut WebSocket,
+) -> Result<()> {
+    let mut state = sub.state.clone();
+    loop {
+        let (_, phase) = *state.borrow_and_update();
+        if phase == StateChange::Purged {
+            return Err(Error::NotFound);
+        }
+        // Pause immediately, including an incremental read in progress. A restored room starts again with its latest HEAD.
+        tokio::select! {
+            biased;
+            _ = state.changed() => continue,
+            result = async {
+                if phase == StateChange::Trashed {
+                    while let Some(pong) = heartbeat(socket).await {
+                        send(socket, pong).await?;
+                    }
+                    Ok(())
+                } else {
+                    active(s, p, id, options, sub, socket).await
+                }
+            } => return result,
+        }
+    }
+}
+
+async fn active(
     s: &SyncService,
     p: &Principal,
     id: &str,
@@ -282,12 +355,9 @@ async fn relay(
                 let count = *sub.peers.borrow_and_update();
                 Message::Text(json!({"type":"peers","devices":count}).to_string().into())
             },
-            msg = socket.recv() => match msg {
-                Some(Ok(Message::Text(t))) if serde_json::from_str::<Value>(&t).is_ok_and(|v| v["type"] == "ping") =>
-                    Message::Text(r#"{"type":"pong"}"#.into()),
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
-                // Tungstenite automatically answers WebSocket Ping control frames.
-                _ => continue,
+            pong = heartbeat(socket) => match pong {
+                Some(message) => message,
+                None => return Ok(()),
             },
         };
         send(socket, message).await?;

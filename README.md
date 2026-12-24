@@ -2,7 +2,7 @@
 
 An open-source, self-hosted sync server for Quiet.md, built with Rust.
 
-The current build supports local and external accounts, device pairing, two-way library sync and live updates with Quiet 0.2.16. It targets Sync Protocol 4, object version 1 and library format 6. History management, trash, garbage collection, exports and the web interface are still under development.
+The current build supports local and external accounts, device pairing, two-way library sync and live updates with Quiet 0.2.16. It targets Sync Protocol 4, object version 1 and library format 6. It also supports quotas, history, restore, trash, garbage collection, exports and account deletion. The web user interface is still under development.
 
 ## Run locally
 
@@ -87,19 +87,48 @@ Forward WebSocket upgrades and allow request bodies of at least 32 MiB + 64 KiB 
 
 Files up to 32 MiB use a single blob. Larger files use 8 MiB chunks up to the configured file limit of 1 GiB or less. The server limits expanded snapshot metadata to 64 MiB, including repeated subtrees and path prefixes. If configured, `limits.max_upload_per_hour` counts uploaded object bytes including duplicates in each UTC hour and survives restarts.
 
+## Manage data
+
+Use Quiet to inspect cloud space, restore an earlier file as a new edit or copy all active libraries into a local directory. The version number comes from the history listing.
+
+```sh
+quiet sync space --json
+quiet sync space Notes --history
+quiet sync history Notes/readme.md
+quiet sync restore Notes/readme.md 2
+quiet sync export ./backup
+```
+
+The server keeps all versions by default. Set `data.history.mode = "tiered"` to keep progressively fewer versions as they age. The default tiers keep every version for seven days, then the last version of each UTC hour through day 30, each day through day 180 and each Monday-based week through day 365. Each library always keeps its current version. Manual history clearing accepts a whole library or a time cutoff. File-specific filters are rejected to preserve restorable snapshots.
+
+Trashed libraries retain their history for `data.trash_days` (30 by default). Restoring a library preserves its last commit and sequence number. Permanent removal and history clearing drop references. Physical storage is released only after the last reference and upload protection have expired and deletion is confirmed.
+
+```sh
+quiet-sync account quota "$USER_ID"
+quiet-sync account quota "$USER_ID" 10GiB
+quiet-sync account quota "$USER_ID" unlimited
+quiet-sync account quota "$USER_ID" inherit
+quiet-sync gc --dry-run --user "$USER_ID"
+quiet-sync gc --user "$USER_ID"
+```
+
+The default quota is unlimited. `inherit` uses `data.default_quota`, and `0B` blocks new bytes. Lowering a quota leaves existing data readable. Storage usage counts each object once per account across all libraries, including retained versions, trash and unpublished uploads. Uploads in progress reserve space. File listings show logical sizes and can count the same content more than once. The account's pending bytes are included in history.
+
+Automatic maintenance runs at startup and every `data.gc_interval_hours` (six hours by default). Manual GC collects unreachable objects without pruning history or emptying trash. Omit `--user` to scan every account. A dry run reports candidate objects and bytes without changing any records or deleting files. Active exports and recently uploaded or reused objects remain protected. The default upload protection period is 24 hours.
+
+Use `account disable` to suspend access and keep data. **Permanent deletion** requires `quiet-sync account delete "$USER_ID" --confirm`. Access is revoked immediately. The command reports `deleting` while cleanup is pending and `deleted` if it finishes immediately. Keep the service running to retry cleanup. Sign-in identities remain reserved until all data has been removed. Set `data.allow_account_deletion = false` to disable [self-service deletion](docs/authentication.md#web-requests).
+
 ## Persistence
 
 Choose the metadata database and object store independently. The defaults are SQLite at `data/quiet-sync.sqlite3` and a local object store at `data/store/`. Keep the SQLite database and its journal files outside the object store. For PostgreSQL, create a dedicated database and grant the configured role permission to create and migrate tables.
 
-For S3, create the bucket first and reserve a prefix for this instance. The service needs conditional writes with `If-None-Match: *`, reads including range requests, object metadata, deletions and listing under the prefix. Startup verifies these operations under `checks/`. Regular objects use unique, user-scoped keys under `objects/`. In versioned buckets, deleting an object can leave earlier versions behind.
+For S3, create the bucket first and reserve a prefix for this instance. Grant conditional writes with `If-None-Match: *`, range reads, metadata, listing, deletion and multipart uploads. Startup probes a fresh key under `checks/`. Regular objects live under `objects/` and temporary archives under `exports/`. Permanent cleanup also requires listing object versions and deleting individual versions, even on an unversioned bucket. If the backend cannot confirm removal of all versions and delete markers, cleanup stays pending. Configure a bucket lifecycle rule to abort abandoned multipart uploads.
 
 Use a single instance directory even with remote backends. Only one process may manage a given database and store. Changing a path, URL, bucket or prefix does not copy existing data. Stop the server and back up the database and object store together before upgrading.
 
 To apply migrations separately, stop the server and run `quiet-sync --config /path/to/config.toml migrate`. This command takes the same lock as `serve` and only accesses the database. Both commands reject unknown migration history or missing model columns.
 
-Startup samples one confirmed object to detect an empty or incorrect mount. Pending writes are checked at startup and retried in the background. An uncertain S3 write keeps its reservation until the server can verify the bytes or the client uploads the same object again. Unfinished deletions and exports still block startup.
-
-Storage quota counts each object once per user across libraries, including uploads awaiting a commit. Previous versions and unused uploads continue to consume space until garbage collection is available. Monitor disk or bucket usage and keep independent backups.
+Startup samples one confirmed object to detect an empty or incorrect mount. Pending writes are checked at startup and retried in the background. An uncertain S3 write keeps its reservation until the server can verify the bytes or the client uploads the same object again. If an upload never becomes visible after account deletion has started, the reservation can block final cleanup. Check the provider's write records before intervening. The service retries unfinished deletions and rebuilds interrupted ZIP exports from the original pinned snapshots.
 
 ## Development
 
@@ -109,7 +138,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-The default tests use temporary SQLite files, local storage, loopback identity providers and a Unix socket on Unix. The [manual CI workflow](.github/workflows/ci.yml) also tests PostgreSQL and an S3-compatible server across all four backend combinations. Run the optional tests only against fresh, disposable resources. Use separate databases for migration and authentication tests.
+The default tests use temporary SQLite files, local storage, loopback identity providers and a Unix socket on Unix. The [manual CI workflow](.github/workflows/ci.yml) also tests PostgreSQL and Moto's S3 API across all four backend combinations, including versioned object deletion. Run the optional tests only against fresh, disposable resources. Use separate databases for migration and authentication tests.
 
 ```sh
 QUIET_SYNC_TEST_POSTGRES="$TEST_DATABASE_URL" cargo test --locked --test database -- --ignored
@@ -117,6 +146,8 @@ QUIET_SYNC_TEST_POSTGRES="$TEST_AUTH_DATABASE_URL" cargo test --locked --lib aut
 QUIET_SYNC_TEST_POSTGRES="$TEST_AUTH_DATABASE_URL" cargo test --locked --test auth postgres -- --ignored --exact
 QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib storage::tests::s3_round_trip -- --ignored
 QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib s3_redelivery -- --ignored
+QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib s3_purge -- --ignored
+QUIET_SYNC_TEST_CONFIG="$TEST_S3_CONFIG" cargo test --locked --lib multipart_round_trip -- --ignored
 QUIET_SYNC_TEST_CONFIG="$TEST_BACKEND_CONFIG" cargo test --locked --bin quiet-sync configured_backends_survive_restart -- --ignored
 QUIET_SYNC_TEST_CONFIG="$TEST_BACKEND_CONFIG" cargo test --locked --test sync configured -- --ignored --exact
 ```

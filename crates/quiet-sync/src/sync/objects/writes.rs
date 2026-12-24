@@ -60,15 +60,27 @@ pub(in crate::sync) async fn upload(
     p: &Principal,
     frames: Vec<Frame>,
 ) -> Result<()> {
+    let transferred = frames.iter().map(|frame| frame.body.len() as i64).sum();
+    write(s, p, frames, transferred).await
+}
+
+/// A server-generated restore commit consumes storage, but transfers no bytes from the client.
+pub(in crate::sync) async fn upload_restore(
+    s: &SyncService,
+    p: &Principal,
+    frame: Frame,
+) -> Result<()> {
+    write(s, p, vec![frame], 0).await
+}
+
+async fn write(s: &SyncService, p: &Principal, frames: Vec<Frame>, transferred: i64) -> Result<()> {
     if frames.is_empty() {
         return Ok(());
     }
     let user = p.user_id.as_str();
-    let mut transferred = 0;
     let mut items = Vec::<Item>::new();
     for frame in frames {
         let edges = frame.validate()?;
-        transferred += frame.body.len() as i64;
         if let Some(existing) = items.iter().find(|item| item.frame.sha == frame.sha) {
             if existing.frame.kind != frame.kind || existing.frame.body != frame.body {
                 return Err(Error::BadObject);
@@ -158,12 +170,7 @@ async fn reserve(
             .filter(|_| transferred > 0);
         if added > 0 || hourly.is_some() {
             let owner = User::filter_by_user_id(user).get(tx).await?;
-            let limit = match owner.quota_mode.as_str() {
-                "inherit" => s.config.data.default_quota,
-                "limited" => owner.quota_bytes,
-                "unlimited" => None,
-                _ => return Err(Error::Internal),
-            };
+            let limit = s.auth.effective_quota(&owner)?;
             if added > 0
                 && added > limit.unwrap_or(i64::MAX) - owner.used_bytes - owner.reserved_bytes
             {

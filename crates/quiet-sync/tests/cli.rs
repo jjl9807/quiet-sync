@@ -270,3 +270,45 @@ fn offline_account_commands_handle_passwords_and_external_only_users() {
     run(&["enable", local_id], None);
     assert!(!dir.path().join("data/store").exists());
 }
+
+#[test]
+fn quota_overrides_and_confirmed_deletion_work_offline() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("config.toml"),
+        "server.public_url = 'http://localhost'\ndata.default_quota = '10MiB'\ndata.allow_account_deletion = false").unwrap();
+    let run = |args: &[&str]| {
+        let output = cli(dir.path()).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let created = run(&["account", "create", "--external-only"]);
+    let id = created["user_id"].as_str().unwrap();
+    assert_eq!(run(&["account", "quota", id])["quota_bytes"], 10 << 20);
+    for (value, mode, limit) in [
+        ("0B", "limited", Some(0)),
+        ("2GB", "limited", Some(2_000_000_000)),
+        ("unlimited", "unlimited", None),
+        ("inherit", "inherit", Some(10 << 20)),
+    ] {
+        let quota = run(&["account", "quota", id, value]);
+        assert_eq!(quota["mode"], mode);
+        assert_eq!(quota["quota_bytes"], serde_json::json!(limit));
+    }
+    for args in [
+        vec!["account", "quota", id, "-1B"],
+        vec!["account", "delete", id],
+    ] {
+        let output = cli(dir.path()).args(args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+    }
+    assert_eq!(run(&["account", "list"])[0]["state"], "active");
+    assert_eq!(run(&["gc", "--dry-run"])["dry_run"], true);
+    assert!(!dir.path().join("data/store").exists());
+    assert_eq!(run(&["gc", "--user", id])["objects"], 0);
+    assert_eq!(
+        run(&["account", "delete", id, "--confirm"])["state"],
+        "deleted"
+    );
+    assert_eq!(run(&["account", "list"]), serde_json::json!([]));
+}

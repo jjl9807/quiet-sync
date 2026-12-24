@@ -1,11 +1,18 @@
 //! Protocol 4 library and object endpoints shared by native and web clients.
 
 mod changes;
+mod export;
+mod gc;
 mod graph;
+mod history;
 mod library;
+mod lifecycle;
 mod live;
 mod model;
 mod objects;
+mod space;
+
+pub use lifecycle::preview_gc;
 
 use std::{
     collections::HashMap,
@@ -20,13 +27,13 @@ use axum::{
     http::{Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use http_body_util::BodyExt;
 use serde::Serialize;
 use serde_json::json;
 use tokio::{
-    sync::{RwLock, Semaphore, watch},
+    sync::{Notify, RwLock, Semaphore, watch},
     time::timeout,
 };
 
@@ -51,6 +58,10 @@ enum Error {
     Auth(#[from] auth::Error),
     #[error("invalid request")]
     Invalid,
+    #[error("operation conflicts with current state")]
+    Conflict,
+    #[error("resource no longer available")]
+    Gone,
     #[error("invalid object or reference")]
     BadObject,
     #[error("transfer or library limit exceeded")]
@@ -105,6 +116,8 @@ impl IntoResponse for Error {
             Self::NotFound => return auth::Error::NotFound.into_response(),
             Self::Unavailable => return auth::Error::Unavailable.into_response(),
             Self::Internal => return auth::Error::Internal.into_response(),
+            Self::Conflict => (StatusCode::CONFLICT, "conflict"),
+            Self::Gone => (StatusCode::GONE, "gone"),
             Self::Upgrade => (StatusCode::UPGRADE_REQUIRED, "upgrade_required"),
             Self::BadObject => (StatusCode::BAD_REQUEST, "bad_object"),
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
@@ -137,6 +150,8 @@ pub struct SyncService {
     config: Arc<Config>,
     store: ObjectStore,
     live: Arc<live::Hub>,
+    exports: Arc<export::Exports>,
+    cleanup: Arc<Notify>,
     traffic: Arc<objects::Traffic>,
     buffers: Arc<Semaphore>,
     locks: Arc<Mutex<HashMap<String, Weak<RwLock<()>>>>>,
@@ -151,6 +166,8 @@ impl SyncService {
             auth,
             store,
             live: Arc::default(),
+            exports: Arc::default(),
+            cleanup: Arc::default(),
             traffic: Arc::default(),
             buffers: Arc::new(Semaphore::new(8)),
             locks: Arc::default(),
@@ -161,8 +178,13 @@ impl SyncService {
     pub fn routes(&self) -> Router {
         objects::routes()
             .merge(library::routes())
+            .merge(history::routes())
+            .merge(export::routes())
+            .merge(space::routes())
+            .route("/api/account", delete(lifecycle::delete_account))
             .route("/v1/libraries/{id}/changes", post(changes::pull))
             .layer(middleware::from_fn_with_state(self.clone(), access))
+            .merge(export::download_routes())
             .route("/v1/libraries/{id}/live", get(live::upgrade))
             .layer(middleware::from_fn_with_state(
                 self.auth.clone(),
@@ -184,17 +206,7 @@ impl SyncService {
     }
 
     pub async fn maintain(&self) {
-        let mut stop = self.stop.clone();
-        loop {
-            tokio::select! {
-                _ = stop.changed() => return,
-                _ = tokio::time::sleep(Duration::from_secs(60)) => {
-                    if let Err(error) = objects::recover_pending(self).await {
-                        tracing::warn!(%error, "Could not finish pending uploads");
-                    }
-                }
-            }
-        }
+        tokio::join!(export::run(self), lifecycle::run(self));
     }
 }
 
@@ -205,14 +217,20 @@ pub async fn recover(db: &Database, store: &ObjectStore, config: &Config) -> std
 }
 
 async fn access(State(s): State<SyncService>, mut req: Request, next: Next) -> Result<Response> {
-    let p = s
-        .auth
-        .authenticate(auth::bearer(req.headers())?, "device")
-        .await?;
+    let p = if req.uri().path().starts_with("/api/") {
+        s.auth.web_session(req.headers()).await?
+    } else {
+        s.auth
+            .authenticate(auth::bearer(req.headers())?, "device")
+            .await?
+    };
     let mut stop = s.stop.clone();
     let receive = async {
         let permit = s.buffers.acquire().await.map_err(|_| Error::Unavailable)?;
-        if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH) {
+        if matches!(
+            *req.method(),
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        ) {
             let path = req.uri().path();
             let limit = if req.method() == Method::PUT {
                 model::MAX_BLOB
@@ -231,7 +249,12 @@ async fn access(State(s): State<SyncService>, mut req: Request, next: Next) -> R
         result = timeout(Duration::from_secs(300), receive) => result.map_err(|_| Error::Unavailable)??,
     };
     // Never hold a snapshot lock while waiting for a client to upload its request.
-    let _guard = s.gc_lock(&p.user_id).read_owned().await;
+    let _guard = if req.uri().path() == "/v1/me/space/pending/clear" {
+        // The collector takes the exclusive side of this lock while marking.
+        None
+    } else {
+        Some(s.gc_lock(&p.user_id).read_owned().await)
+    };
     s.auth.expires(&p).await?;
     req.extensions_mut().insert(p);
     Ok(next.run(req).await)

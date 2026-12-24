@@ -186,7 +186,7 @@ fn size(text: &str, path: &str) -> Result<i64, ConfigError> {
     positive(bytes(text, path)?, path)
 }
 
-fn bytes(text: &str, path: &str) -> Result<i64, ConfigError> {
+pub(crate) fn bytes(text: &str, path: &str) -> Result<i64, ConfigError> {
     let invalid = || {
         ConfigError::field(
             path,

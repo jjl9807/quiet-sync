@@ -33,7 +33,7 @@ use crate::{
 
 pub(super) use recovery::recover;
 pub(super) use recovery::recover_pending;
-pub(super) use writes::{Traffic, upload};
+pub(super) use writes::{Traffic, upload, upload_restore};
 
 const MIME: &str = "application/octet-stream";
 const KIND: &str = "quiet-object";

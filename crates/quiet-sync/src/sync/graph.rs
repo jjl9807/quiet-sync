@@ -238,6 +238,34 @@ fn file(e: &Entry) -> Option<File> {
     })
 }
 
+impl Reader<'_> {
+    async fn retained(&mut self, id: Option<&str>) -> Result<Snapshot> {
+        let Some(id) = id else {
+            return Ok(Snapshot::default());
+        };
+        let frame = self
+            .get(id, Kind::Commit)
+            .await?
+            .ok_or(Error::Unavailable)?;
+        let current = model::commit(&frame.body).map_err(|_| Error::Unavailable)?;
+        self.snapshot(id, current, true)
+            .await
+            .map_err(|err| match err {
+                Error::Missing(_) | Error::BadObject => Error::Unavailable,
+                other => other,
+            })
+    }
+}
+
+// The caller pins the published root under the user's GC read lock.
+pub(super) async fn snapshot(
+    s: &SyncService,
+    user: &str,
+    commit: Option<&str>,
+) -> Result<Snapshot> {
+    Reader::new(s, user).retained(commit).await
+}
+
 pub(super) async fn snapshots(
     s: &SyncService,
     user: &str,
@@ -253,22 +281,7 @@ pub(super) async fn snapshots(
     if next.parent.as_deref() != from {
         return Err(Error::BadObject);
     }
-    let old = if let Some(id) = from {
-        let frame = reader
-            .get(id, Kind::Commit)
-            .await?
-            .ok_or(Error::Unavailable)?;
-        let current = model::commit(&frame.body)?;
-        reader
-            .snapshot(id, current, true)
-            .await
-            .map_err(|err| match err {
-                Error::Missing(_) | Error::BadObject => Error::Unavailable,
-                other => other,
-            })?
-    } else {
-        Snapshot::default()
-    };
+    let old = reader.retained(from).await?;
     Ok((old, reader.snapshot(to, next, false).await?))
 }
 

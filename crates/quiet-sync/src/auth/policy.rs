@@ -145,12 +145,22 @@ fn validate(service: &AuthService, request: &Request, quiet: bool) -> Result<()>
             .strip_prefix("/v1/libraries/")
             .and_then(|path| path.strip_suffix("/live"))
             .is_some_and(|id| !id.is_empty() && !id.contains('/'));
-        if protocol != Some("4") && !(protocol.is_none() && (path == "/v1/status" || live)) {
+        let download = request.method() == Method::GET
+            && path
+                .strip_prefix("/v1/exports/")
+                .and_then(|tail| tail.split_once('/'))
+                .is_some_and(|(id, token)| {
+                    !id.is_empty() && !token.is_empty() && !token.contains('/')
+                });
+        if protocol != Some("4")
+            && !(protocol.is_none() && (path == "/v1/status" || live || download))
+        {
             return Err(Error::Upgrade);
         }
     } else if !matches!(*request.method(), Method::GET | Method::HEAD)
         && (one(request.headers(), "origin")?.is_none()
-            || one(request.headers(), "x-quiet-sync")? != Some("1"))
+            // The download form verifies a one-time session-bound CSRF value instead.
+            || (path != "/exports/download" && one(request.headers(), "x-quiet-sync")? != Some("1")))
     {
         return Err(Error::Forbidden);
     }
@@ -175,13 +185,14 @@ pub(crate) async fn protect(
     next: Next,
 ) -> Response {
     let quiet = request.uri().path().starts_with("/v1/");
+    let cors_allowed = quiet && !request.uri().path().starts_with("/v1/exports/");
     let server = &service.config.server;
     let origin = one(request.headers(), "origin");
     let allowed = match origin {
         Ok(None) => true,
         Ok(Some(value)) => {
             value == server.public_url.origin().ascii_serialization()
-                || quiet
+                || cors_allowed
                     && server
                         .allowed_origins
                         .iter()
@@ -208,7 +219,7 @@ pub(crate) async fn protect(
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.append(VARY, HeaderValue::from_static("Origin"));
-    if quiet
+    if cors_allowed
         && allowed
         && let Some(origin) = cors
     {

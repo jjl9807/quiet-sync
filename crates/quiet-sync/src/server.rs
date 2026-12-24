@@ -142,16 +142,7 @@ pub async fn migrate(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
-async fn initialize(config: &Config) -> io::Result<Backends> {
-    let (db, report) = open_database(config).await?;
-    info!(
-        applied = report.applied(),
-        skipped = report.skipped(),
-        "Database migrations complete"
-    );
-    let store = ObjectStore::open(&config.storage)
-        .await
-        .map_err(io::Error::other)?;
+pub(crate) async fn verify_store(db: &Database, store: &ObjectStore) -> io::Result<()> {
     store.check().await.map_err(io::Error::other)?;
     // A successful probe alone cannot distinguish an empty mount from the expected store.
     if let Some(row) = db.startup_sample().await.map_err(io::Error::other)? {
@@ -162,6 +153,20 @@ async fn initialize(config: &Config) -> io::Result<Backends> {
             .await
             .map_err(io::Error::other)?;
     }
+    Ok(())
+}
+
+async fn initialize(config: &Config) -> io::Result<Backends> {
+    let (db, report) = open_database(config).await?;
+    info!(
+        applied = report.applied(),
+        skipped = report.skipped(),
+        "Database migrations complete"
+    );
+    let store = ObjectStore::open(&config.storage)
+        .await
+        .map_err(io::Error::other)?;
+    verify_store(&db, &store).await?;
     sync::recover(&db, &store, config).await?;
     Ok(Backends { db, store })
 }
@@ -182,11 +187,11 @@ pub async fn run(config: Config) -> io::Result<()> {
     let app = health_routes(backends)
         .merge(auth::routes(auth.clone()))
         .merge(sync.routes());
+    let commands = admin.serve(auth, sync.clone(), stop.clone());
     let recovery = async move {
         sync.maintain().await;
         Ok::<_, io::Error>(())
     };
-    let commands = admin.serve(auth, stop.clone());
     info!(address = %main.local_addr()?, "Serving quiet-sync");
     let http = listen(main, app, stop.clone());
     let telemetry = async {

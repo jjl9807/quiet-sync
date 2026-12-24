@@ -78,7 +78,7 @@ impl AuthService {
         }
     }
 
-    fn cookie<'a>(&self, headers: &'a HeaderMap, key: &str) -> Result<&'a str> {
+    pub(crate) fn cookie<'a>(&self, headers: &'a HeaderMap, key: &str) -> Result<&'a str> {
         let name = self.cookie_name(key);
         let mut values = headers
             .get_all(header::COOKIE)
@@ -94,10 +94,12 @@ impl AuthService {
         Ok(first)
     }
 
-    fn set_cookie(&self, response: &mut Response, key: &str, value: &str) -> Result<()> {
+    pub(crate) fn set_cookie(&self, response: &mut Response, key: &str, value: &str) -> Result<()> {
         let name = self.cookie_name(key);
         let seconds = if value.is_empty() {
             0
+        } else if key == "quiet_export" {
+            600
         } else if key == FLOW {
             300
         } else {
@@ -117,7 +119,7 @@ impl AuthService {
         Ok(())
     }
 
-    async fn web_session(&self, headers: &HeaderMap) -> Result<Principal> {
+    pub(crate) async fn web_session(&self, headers: &HeaderMap) -> Result<Principal> {
         self.authenticate(self.cookie(headers, SESSION)?, "web")
             .await
     }
@@ -207,7 +209,7 @@ struct Verification {
 
 fn operation(name: String) -> Result<String> {
     match name.as_str() {
-        "pair" | "rotate_key" | "bind" | "unbind" => Ok(name),
+        "pair" | "rotate_key" | "bind" | "unbind" | "delete_account" => Ok(name),
         _ => Err(Error::Invalid),
     }
 }
@@ -327,7 +329,8 @@ async fn account(State(auth): State<AuthService>, Web(p): Web) -> Result<Json<Va
     let identities = auth.identities(&p).await?;
     Ok(Json(json!({
         "id": user.user_id, "name": user.name, "email": user.email, "picture": user.picture,
-        "username": username, "identities": identities, "key_rotated_at": rotated_at
+        "username": username, "identities": identities, "key_rotated_at": rotated_at,
+        "allow_account_deletion": auth.config.data.allow_account_deletion
     })))
 }
 

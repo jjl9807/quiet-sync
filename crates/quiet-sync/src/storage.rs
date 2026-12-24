@@ -1,5 +1,7 @@
 //! Immutable object bytes. The database owns the association between a user, an object ID and a physical key.
 
+mod archive;
+mod gc;
 mod local;
 
 #[cfg(test)]
@@ -127,7 +129,20 @@ impl ObjectStore {
             }
         }
         .await;
-        self.delete(&key).await?;
+        // The fresh probe has only one version. Remove it directly instead of leaving a marker on each restart.
+        if self.local.is_none()
+            && let Some(version) = self.operator.stat(key.as_str()).await?.version()
+        {
+            self.operator
+                .delete_with(key.as_str())
+                .version(version)
+                .await?;
+            if self.operator.exists(key.as_str()).await? {
+                return Err(StorageError::Verification);
+            }
+        } else {
+            self.delete(&key).await?;
+        }
         check
     }
 

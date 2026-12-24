@@ -1,6 +1,7 @@
 //! Library metadata and conditional publication for Quiet protocol 4.
 
-mod index;
+pub(super) mod index;
+mod trash;
 
 #[cfg(test)]
 mod tests;
@@ -9,7 +10,7 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,7 +26,16 @@ use crate::{
 pub(super) fn routes() -> Router<SyncService> {
     Router::new()
         .route("/v1/libraries", get(list).post(create))
-        .route("/v1/libraries/{id}", get(show).patch(rename))
+        .route(
+            "/v1/libraries/{id}",
+            get(show).patch(rename).delete(trash::remove),
+        )
+        .route("/v1/libraries/{id}/undelete", post(trash::undelete))
+        .route("/v1/libraries/{id}/purge", post(trash::purge))
+        .route("/api/libraries", get(list))
+        .route("/api/libraries/{id}", delete(trash::remove))
+        .route("/api/libraries/{id}/undelete", post(trash::undelete))
+        .route("/api/libraries/{id}/purge", post(trash::purge))
         .route("/v1/libraries/{id}/head", get(get_head).post(move_head))
         .route("/v1/libraries/{id}/commit", post(commit))
 }
@@ -84,7 +94,7 @@ async fn active(tx: &mut dyn Executor, user: &str, id: &str) -> toasty::Result<O
     .await
 }
 
-async fn load(s: &SyncService, user: &str, id: &str) -> Result<Library> {
+pub(super) async fn load(s: &SyncService, user: &str, id: &str) -> Result<Library> {
     if id.contains('\0') {
         return Err(Error::NotFound);
     }
@@ -252,7 +262,7 @@ async fn move_head(
     Payload(body): Payload,
 ) -> Result<Json<Head>> {
     let seen = head(&s, &p.user_id, &id).await?;
-    publish(&s, &p, &id, seen, Move::parse(&body)?).await
+    publish(&s, &p, &id, seen, Move::parse(&body)?, None).await
 }
 
 async fn commit(
@@ -274,7 +284,7 @@ async fn commit(
         objects::upload(&s, &p, frames).await?;
         seen = head(&s, &p.user_id, &id).await?;
     }
-    publish(&s, &p, &id, seen, input).await
+    publish(&s, &p, &id, seen, input, None).await
 }
 
 async fn publish(
@@ -283,6 +293,7 @@ async fn publish(
     id: &str,
     seen: Head,
     input: Move,
+    restore: Option<&str>,
 ) -> Result<Json<Head>> {
     if seen.commit != input.expect {
         return Err(Error::HeadMoved(seen));
@@ -294,6 +305,9 @@ async fn publish(
     let seq = seen.seq.checked_add(1).ok_or(Error::Internal)?;
     s.db.write_checked(Some(user), async |tx| {
         require_session(tx, p).await?;
+        if let Some(target) = restore {
+            retained(tx, user, id, target).await?.ok_or(Error::NotFound)?;
+        }
         let time = now();
         let guard = if input.expect.is_some() {
             "head_sha = $8"
@@ -340,4 +354,120 @@ async fn publish(
     };
     s.live.publish(p, id, input.expect, moved.clone());
     Ok(Json(moved))
+}
+
+pub(super) use trash::expire;
+
+async fn retained(
+    tx: &mut dyn Executor,
+    user: &str,
+    id: &str,
+    target: &str,
+) -> toasty::Result<Option<LibraryCommit>> {
+    let f = LibraryCommit::fields();
+    LibraryCommit::filter(
+        f.user_id()
+            .eq(user)
+            .and(f.library_id().eq(id))
+            .and(f.commit_sha().eq(target)),
+    )
+    .first()
+    .exec(tx)
+    .await
+}
+
+async fn stored_commit(s: &SyncService, user: &str, sha: &str) -> Result<model::Commit> {
+    let frame = objects::read(s, user, sha)
+        .await?
+        .filter(|frame| frame.kind == model::Kind::Commit)
+        .ok_or(Error::Unavailable)?;
+    model::commit(&frame.body).map_err(|_| Error::Unavailable)
+}
+
+// Preserve the protocol's commit field order when generating a new object on the server.
+#[derive(serde::Serialize)]
+struct RestoredCommit<'a> {
+    v: i64,
+    tree: String,
+    parent: &'a str,
+    device: String,
+    device_name: &'a str,
+    time: i64,
+    message: String,
+    enc: &'static str,
+    format: i64,
+    app: &'static str,
+}
+
+pub(super) async fn restore(
+    s: &SyncService,
+    p: &Principal,
+    id: &str,
+    target: &str,
+) -> Result<Json<Head>> {
+    use crate::db::models::Session;
+
+    let user = p.user_id.as_str();
+    let seen = head(s, user, id).await?;
+    let parent = seen.commit.as_deref().ok_or(Error::NotFound)?;
+    let entry =
+        s.db.read(async |conn| retained(conn, user, id, target).await)
+            .await?
+            .ok_or(Error::NotFound)?;
+    let version = stored_commit(s, user, target).await?;
+    if target == parent || stored_commit(s, user, parent).await?.tree == version.tree {
+        return s
+            .db
+            .write_checked(Some(user), async |tx| {
+                require_session(tx, p).await?;
+                retained(tx, user, id, target)
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                let current = current(active(tx, user, id).await?.ok_or(Error::NotFound)?);
+                if current != seen {
+                    return Err(Error::HeadMoved(current));
+                }
+                Ok(Json(current))
+            })
+            .await;
+    }
+
+    let session =
+        s.db.read(async |conn| {
+            let f = Session::fields();
+            Session::filter(f.user_id().eq(user).and(f.session_id().eq(&p.session_id)))
+                .first()
+                .exec(conn)
+                .await
+        })
+        .await?
+        .ok_or(Error::NotFound)?;
+    let body = serde_json::to_vec(&RestoredCommit {
+        v: 1,
+        tree: version.tree,
+        parent,
+        device: session.device_id.ok_or(Error::Invalid)?,
+        device_name: session
+            .device_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Quiet"),
+        time: now(),
+        message: format!("Restored version {}", entry.seq),
+        enc: "none",
+        format: 6,
+        app: "quiet-sync",
+    })?;
+    let sha = model::hash(model::Kind::Commit, &body);
+    let frame = model::Frame {
+        sha: sha.clone(),
+        kind: model::Kind::Commit,
+        body: body.into(),
+    };
+    objects::upload_restore(s, p, frame).await?;
+    let input = Move {
+        expect: seen.commit.clone(),
+        commit: sha,
+    };
+    publish(s, p, id, seen, input, Some(target)).await
 }

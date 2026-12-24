@@ -56,6 +56,18 @@ fn profile(user: &User) -> Value {
     })
 }
 
+// Protocol 4 requires integer limits. Keep this JSON-safe sentinel out of quota enforcement.
+const UNLIMITED: i64 = (1 << 53) - 1;
+
+impl AuthService {
+    pub(crate) fn usage(&self, user: &User) -> Result<Value> {
+        Ok(json!({
+            "current": user.current_bytes, "history": user.used_bytes - user.current_bytes,
+            "quota": self.effective_quota(user)?.unwrap_or(UNLIMITED), "pending": user.pending_bytes,
+        }))
+    }
+}
+
 async fn me(State(service): State<AuthService>, Device(p): Device) -> Result<Json<Value>> {
     let user = service
         .db
@@ -72,21 +84,10 @@ async fn me(State(service): State<AuthService>, Device(p): Device) -> Result<Jso
         })
         .await?
         .ok_or(Error::Unauthorized)?;
-    let quota = match user.quota_mode.as_str() {
-        "inherit" => service.config.data.default_quota,
-        "limited" => user.quota_bytes,
-        "unlimited" => None,
-        _ => return Err(Error::Internal),
-    };
-    // Protocol 4 requires integer limits. Keep this JSON-safe sentinel out of quota enforcement.
-    const UNLIMITED: i64 = (1 << 53) - 1;
     let limits = &service.config.limits;
     Ok(Json(json!({
         "user": profile(&user), "sign_ins": [],
-        "usage": {
-            "current": user.current_bytes, "history": user.used_bytes - user.current_bytes,
-            "quota": quota.unwrap_or(UNLIMITED), "pending": user.pending_bytes,
-        },
+        "usage": service.usage(&user)?,
         "limits": {
             "max_file_bytes": limits.max_file_size,
             "max_files_per_library": limits.max_files_per_library.unwrap_or(UNLIMITED),

@@ -23,7 +23,11 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo install s3s-fs --version '=0.17.0' --locked --features binary --debug
+      - name: Install the S3 test server
+        run: |
+          python3 -m venv "$RUNNER_TEMP/moto"
+          "$RUNNER_TEMP/moto/bin/python" -m pip install 'moto[server]==5.2.7'
+          echo "$RUNNER_TEMP/moto/bin" >> "$GITHUB_PATH"
       - name: Test PostgreSQL, S3 and backend combinations
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
@@ -38,12 +42,23 @@ jobs:
           cargo test --locked --test auth postgres -- --ignored --exact
 
           root=$(mktemp -d)
-          mkdir -p "$root/buckets/quiet-sync"
-          s3s-fs --host 127.0.0.1 --port 9900 --access-key test --secret-key test "$root/buckets" &
+          moto_server -H 127.0.0.1 -p 9900 >"$root/moto.log" 2>&1 &
           pid=$!
           trap 'kill "$pid"' EXIT
           timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/9900) 2>/dev/null; do sleep .1; done'
+          bucket() {
+            python3 - "$1" <<'PY'
+          import boto3, sys
+          s3 = boto3.client("s3", endpoint_url="http://127.0.0.1:9900", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
+          if sys.argv[1] == "create":
+              s3.create_bucket(Bucket="quiet-sync")
+          else:
+              s3.put_bucket_versioning(Bucket="quiet-sync", VersioningConfiguration={"Status":"Enabled"})
+          PY
+          }
+          bucket create
           for db in sqlite postgres; do
+            if [[ "$db" == postgres ]]; then bucket version; fi
             for store in fs s3; do
               name="${db}_${store}"
               echo "Testing $name"
@@ -69,6 +84,10 @@ jobs:
               fi
               cargo test --locked --bin quiet-sync configured_backends_survive_restart -- --ignored
               cargo test --locked --test sync configured -- --ignored --exact
+              if [[ "$store" == s3 ]]; then
+                cargo test --locked --lib s3_purge -- --ignored
+                cargo test --locked --lib multipart_round_trip -- --ignored
+              fi
             done
           done
           cargo test --locked --lib storage::tests::s3_round_trip -- --ignored --exact

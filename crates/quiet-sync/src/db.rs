@@ -10,7 +10,7 @@ use toasty::{
     migration::{MigrationFile, MigrationReport, MigrationSet},
     sql,
 };
-use toasty_core::driver::operation::TransactionMode;
+use toasty_core::driver::operation::{IsolationLevel, TransactionMode};
 use toasty_driver_sqlite::{JournalMode, Sqlite, Synchronous};
 use tokio::sync::Mutex;
 
@@ -60,8 +60,6 @@ pub enum DatabaseError {
     Migration,
     #[error("database schema does not match the registered models")]
     Schema,
-    #[error("unfinished deletions or exports require recovery before startup")]
-    RecoveryRequired,
     #[error("user does not exist")]
     MissingUser,
     #[error("database operation failed")]
@@ -192,6 +190,26 @@ impl Database {
         query(&mut conn).await.map_err(DatabaseError::Query)
     }
 
+    /// Read counters, library heads and their version indexes from a single consistent snapshot.
+    pub(crate) async fn snapshot<T>(
+        &self,
+        operation: impl AsyncFnOnce(&mut Transaction<'_>) -> toasty::Result<T>,
+    ) -> Result<T, DatabaseError> {
+        self.read(async |conn| {
+            let mut builder = conn.transaction_builder();
+            if self.sqlite.is_none() {
+                builder = builder
+                    .isolation(IsolationLevel::RepeatableRead)
+                    .read_only(true);
+            }
+            let mut tx = builder.begin().await?;
+            let value = operation(&mut tx).await?;
+            tx.commit().await?;
+            Ok(value)
+        })
+        .await
+    }
+
     /// Lock the owner before changing any of their rows. Use None only when no user exists yet.
     pub async fn write<T>(
         &self,
@@ -260,21 +278,9 @@ impl Database {
         }
     }
 
-    /// Uploads still awaiting storage confirmation are invisible and retried by the recovery worker.
+    /// The startup probe only samples confirmed data. Workers resume all unfinished transitions.
     pub async fn startup_sample(&self) -> Result<Option<models::Object>, DatabaseError> {
         let mut db = self.pool.clone();
-        let pending = sql::query(
-            "SELECT 1 WHERE EXISTS (SELECT 1 FROM objects WHERE state = 'deleting')
-                OR EXISTS (SELECT 1 FROM users WHERE state = 'deleting')
-                OR EXISTS (SELECT 1 FROM exports WHERE state = 'running'
-                    OR (state <> 'ready' AND archive_key IS NOT NULL))",
-        )
-        .exec(&mut db)
-        .await
-        .map_err(DatabaseError::Query)?;
-        if !pending.is_empty() {
-            return Err(DatabaseError::RecoveryRequired);
-        }
         Ok(
             models::Object::filter(models::Object::fields().state().eq("ready"))
                 .limit(1)

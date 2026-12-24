@@ -44,7 +44,7 @@ pub struct AuthService {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Principal {
     pub(crate) user_id: String,
-    session_id: String,
+    pub(crate) session_id: String,
     pub(crate) device_id: Option<String>,
     scope: &'static str,
 }
@@ -128,13 +128,13 @@ pub(crate) fn now() -> i64 {
         .as_millis() as i64
 }
 
-fn token(prefix: &str) -> String {
+pub(crate) fn token(prefix: &str) -> String {
     let mut bytes = [0; 32];
     OsRng.fill_bytes(&mut bytes);
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn digest(purpose: &str, raw: &str) -> String {
+pub(crate) fn digest(purpose: &str, raw: &str) -> String {
     let hash = Sha256::new()
         .chain_update(purpose)
         .chain_update([0])
