@@ -13,6 +13,7 @@ use axum::{
     routing::get,
 };
 use quiet_sync::{
+    auth::{self, AuthService},
     config::{Config, LOCK_FILE},
     db::Database,
     storage::{ObjectKey, ObjectStore},
@@ -21,7 +22,7 @@ use toasty::migration::MigrationReport;
 use tokio::{net::TcpListener, sync::watch, time::timeout};
 use tracing::info;
 
-fn lock_instance(dir: &Path) -> io::Result<File> {
+pub(crate) fn lock_instance(dir: &Path) -> io::Result<File> {
     fs::create_dir_all(dir)
         .map_err(|e| io::Error::other(format!("cannot create server.data_dir: {e}")))?;
     let lock = File::options()
@@ -32,9 +33,10 @@ fn lock_instance(dir: &Path) -> io::Result<File> {
         .open(dir.join(LOCK_FILE))
         .map_err(|e| io::Error::other(format!("cannot open instance lock: {e}")))?;
     lock.try_lock().map_err(|e| match e {
-        TryLockError::WouldBlock => {
-            io::Error::other("another instance holds the data directory lock")
-        }
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another instance holds the data directory lock",
+        ),
         TryLockError::Error(e) => io::Error::other(format!("cannot lock data directory: {e}")),
     })?;
     Ok(lock)
@@ -109,14 +111,17 @@ async fn listen(
     app: Router,
     mut stop: watch::Receiver<()>,
 ) -> io::Result<()> {
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = stop.changed().await;
-        })
-        .await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = stop.changed().await;
+    })
+    .await
 }
 
-async fn open_database(config: &Config) -> io::Result<(Database, MigrationReport)> {
+pub(crate) async fn open_database(config: &Config) -> io::Result<(Database, MigrationReport)> {
     let db = Database::open(&config.database)
         .await
         .map_err(io::Error::other)?;
@@ -169,8 +174,12 @@ pub async fn run(config: Config) -> io::Result<()> {
         None => None,
     };
     let (shutdown, stop) = watch::channel(());
-    info!(address = %main.local_addr()?, "Serving health checks");
-    let http = listen(main, health_routes(backends), stop.clone());
+    let admin = crate::admin::Channel::bind(&config.server.data_dir)?;
+    let auth = AuthService::new(backends.db.clone(), config.into());
+    let app = health_routes(backends).merge(auth::routes(auth.clone()));
+    let commands = admin.serve(auth, stop.clone());
+    info!(address = %main.local_addr()?, "Serving quiet-sync");
+    let http = listen(main, app, stop.clone());
     let telemetry = async {
         if let Some(listener) = metrics {
             info!(address = %listener.local_addr()?, "Serving metrics");
@@ -184,7 +193,7 @@ pub async fn run(config: Config) -> io::Result<()> {
         drop(shutdown);
         Ok::<_, io::Error>(())
     };
-    tokio::try_join!(signal, http, telemetry)?;
+    tokio::try_join!(signal, http, telemetry, commands)?;
     Ok(())
 }
 

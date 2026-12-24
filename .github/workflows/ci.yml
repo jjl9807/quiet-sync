@@ -32,6 +32,10 @@ jobs:
           set -euo pipefail
           export QUIET_SYNC_TEST_POSTGRES="$PG_ORIGIN/metadata?sslmode=disable"
           cargo test --locked --test database -- --ignored
+          docker exec "$PG_CONTAINER" createdb -U postgres auth
+          export QUIET_SYNC_TEST_POSTGRES="$PG_ORIGIN/auth?sslmode=disable"
+          cargo test --locked --lib auth::accounts::tests::postgres_accounts -- --ignored --exact
+          cargo test --locked --test auth postgres -- --ignored --exact
 
           root=$(mktemp -d)
           mkdir -p "$root/buckets/quiet-sync"

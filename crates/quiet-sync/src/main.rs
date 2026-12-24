@@ -1,3 +1,4 @@
+mod admin;
 mod server;
 
 use std::{path::PathBuf, process::ExitCode};
@@ -26,12 +27,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Start the server (default). Only health and metrics endpoints are available in this build.
+    /// Start the server (default).
     Serve,
     /// Validate configuration without creating files, taking the instance lock or contacting backends.
     CheckConfig,
     /// Apply embedded metadata migrations while the server is stopped.
     Migrate,
+    /// Manage accounts on this instance.
+    #[command(subcommand)]
+    Account(admin::Command),
 }
 
 fn init_logging(settings: &Observability) {
@@ -74,6 +78,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::Migrate => server::migrate(&config),
+        Command::Account(command) => admin::run(config, command),
         Command::Serve => server::run(config),
     };
     if let Err(error) = result {

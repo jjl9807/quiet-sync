@@ -21,6 +21,7 @@ pub use storage::*;
 use load::resolve_path;
 
 pub const LOCK_FILE: &str = "quiet-sync.lock";
+pub const ADMIN_SOCKET: &str = "quiet-sync.sock";
 
 #[derive(Debug)]
 pub struct Config {

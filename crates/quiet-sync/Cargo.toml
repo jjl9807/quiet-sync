@@ -8,24 +8,39 @@ repository.workspace = true
 description = "A self-hosted sync server for Quiet.md"
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+argon2 = "0.5"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 ipnet = "2"
+oauth2 = { version = "5", default-features = false, features = ["reqwest", "rustls-tls"] }
 opendal = { version = "0.60", features = ["services-fs", "services-s3"] }
+openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rand = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rpassword = "7"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 serde_path_to_error = "0.1"
+sha2 = "0.10"
 thiserror = "2"
 toasty = { version = "0.12", features = ["sqlite", "postgresql", "migration"] }
 toasty-core = "0.12"
 toasty-driver-sqlite = "0.12"
-tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
-serde_json = "1"
+chrono = "0.4"
+rsa = { version = "0.9", features = ["pem"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

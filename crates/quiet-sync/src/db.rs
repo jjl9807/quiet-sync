@@ -191,6 +191,18 @@ impl Database {
         user_id: Option<&str>,
         operation: impl AsyncFnOnce(&mut Transaction<'_>) -> toasty::Result<T>,
     ) -> Result<T, DatabaseError> {
+        self.write_checked(user_id, async |tx| {
+            operation(tx).await.map_err(DatabaseError::Query)
+        })
+        .await
+    }
+
+    /// A domain error (such as a failed session check) must roll back the entire transaction.
+    pub async fn write_checked<T, E: From<DatabaseError>>(
+        &self,
+        user_id: Option<&str>,
+        operation: impl AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
         // Queue before checkout so waiting SQLite writers cannot exhaust the pool or block Tokio.
         let _writer = self.writer_permit().await;
         let mut conn = self
@@ -223,10 +235,10 @@ impl Database {
                     .map_err(DatabaseError::Query)?
                     .is_empty()
                 {
-                    return Err(DatabaseError::MissingUser);
+                    return Err(DatabaseError::MissingUser.into());
                 }
             }
-            operation(&mut tx).await.map_err(DatabaseError::Query)
+            operation(&mut tx).await
         }
         .await;
         match result {

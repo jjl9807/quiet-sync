@@ -202,3 +202,71 @@ fn an_unreadable_database_stops_startup_before_storage_or_listeners() {
         assert!(!dir.path().join("data/store").exists());
     }
 }
+
+#[test]
+fn offline_account_commands_handle_passwords_and_external_only_users() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        r#"
+        server.public_url = "http://localhost"
+        [[auth.providers]]
+        id = "team"
+        name = "Team"
+        type = "oidc"
+        issuer = "https://accounts.example.org"
+        client_id = "quiet-sync"
+        client_secret = "test-secret"
+        provisioning = "bind_only"
+        "#,
+    )
+    .unwrap();
+    let run = |args: &[&str], password: Option<&str>| {
+        let mut command = cli(dir.path());
+        let mut child = command
+            .arg("account")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(password) = password {
+            writeln!(child.stdin.take().unwrap(), "{password}").unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        for text in [output.stdout.as_slice(), output.stderr.as_slice()] {
+            let content = String::from_utf8_lossy(text);
+            assert!(
+                !content.contains("private-")
+                    && !content.contains("test-secret")
+                    && !content.contains("$argon2")
+            );
+        }
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let alice = run(&["create", "Alice"], Some("private-original"));
+    let local_id = alice["user_id"].as_str().unwrap();
+    run(&["reset-password", local_id], Some("private-new"));
+    let external = run(&["create", "--external-only"], None);
+    let external_id = external["user_id"].as_str().unwrap();
+    run(&["bind", external_id, "team", "stable-subject"], None);
+    run(&["disable", local_id], None);
+    let rows = run(&["list"], None);
+    let users = rows.as_array().unwrap();
+    assert_eq!(users.len(), 2);
+    assert!(
+        users
+            .iter()
+            .any(|row| row["user_id"] == local_id && row["state"] == "disabled")
+    );
+    assert!(
+        users
+            .iter()
+            .any(|row| row["user_id"] == external_id && row["username"].is_null())
+    );
+    run(&["enable", local_id], None);
+    assert!(!dir.path().join("data/store").exists());
+}

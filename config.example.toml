@@ -45,7 +45,7 @@ pair_code_minutes = 10
 enabled = true
 allow_registration = false
 
-# Use a stable provider ID even if the display name changes.
+# Use a stable provider ID even if the display name changes. Register <public_url>/auth/callback/<id> at each provider.
 # [[auth.providers]]
 # type = "oidc"
 # id = "work"

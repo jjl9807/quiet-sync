@@ -73,14 +73,19 @@ pub(super) fn validate(
     data_dir: &Path,
 ) -> Result<(Database, Storage), ConfigError> {
     let lock = resolve_path(data_dir, LOCK_FILE, "server.data_dir")?;
-    if config_files.iter().any(|file| overlaps(file, &lock)) {
+    let socket = data_dir.join(super::ADMIN_SOCKET);
+    if config_files
+        .iter()
+        .any(|file| overlaps(file, &lock) || overlaps(file, &socket))
+    {
         return Err(ConfigError::field(
             "server.data_dir",
-            "instance lock conflicts with the config file",
+            "instance lock or local socket conflicts with the config file",
         ));
     }
     let mut reserved = config_files.to_vec();
     reserved.push(&lock);
+    reserved.push(&socket);
     let database = database.validate(data_dir)?;
     let sqlite_paths;
     if let DatabaseBackend::Sqlite { path } = &database.backend {
@@ -94,7 +99,7 @@ pub(super) fn validate(
             if reserved.iter().any(|other| overlaps(other, file)) {
                 return Err(ConfigError::field(
                     "database.path",
-                    "database or journal conflicts with the config file or instance lock",
+                    "database or journal conflicts with an instance file",
                 ));
             }
             if file.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
@@ -112,7 +117,7 @@ pub(super) fn validate(
     {
         return Err(ConfigError::field(
             "storage.root",
-            "must be separate from the config file, instance lock and database",
+            "must be separate from the config file, lock, local socket and database",
         ));
     }
     Ok((database, storage))
@@ -356,6 +361,8 @@ mod tests {
             ("path = 'nested/../store/db'", ""),
             ("path = '../config.toml'", ""),
             ("path = 'quiet-sync.lock'", ""),
+            ("path = 'quiet-sync.sock'", ""),
+            (POSTGRES, "root = 'quiet-sync.sock'"),
             ("path = 'metadata'", "root = 'metadata-shm'"),
             ("path = 'metadata'", "root = 'metadata-journal/objects'"),
             (POSTGRES, "root = 'quiet-sync.lock'"),
