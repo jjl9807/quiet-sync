@@ -4,6 +4,8 @@ The account API uses a same-origin web session. Quiet uses a separate device tok
 
 ## Obtain a pairing link
 
+Open the server's public URL, sign in and choose **Devices → Pair Device**. Verify your identity, then scan the QR code or copy the link into Quiet. To issue a reusable personal key, choose **Create Key** and save it before closing the dialog. Expand a device to revoke a single session or disconnect that device.
+
 Create an account with `quiet-sync account create alice` and start the server. This example connects the current Quiet client to the selected server. It reads the password from the terminal and passes a one-time link directly to the Quiet CLI. Use the exact configured origin without a trailing slash.
 
 ```sh
@@ -58,6 +60,7 @@ Send JSON with `Content-Type: application/json`. Every `/api` write requires `Or
 | `DELETE /api/devices/{id}` | Revoke all sessions for one device |
 | `DELETE /api/devices` | Revoke all devices for this account |
 | `GET /api/space` | Account usage and per-library storage summaries |
+| `GET /api/space/overview` | Account usage, active libraries and restorable trash in one snapshot. Both web space endpoints return `null` for an unlimited quota. |
 | `GET /api/libraries` | Active libraries. Pass `?deleted=1` to list recoverable libraries. |
 | `DELETE /api/libraries/{id}` | Move a library to the trash |
 | `POST /api/libraries/{id}/undelete` | Restore a trashed library before its purge deadline |
@@ -82,7 +85,7 @@ Send `{"history":true}` to `POST /api/exports` or use `false` for the current fi
 
 Poll `GET /api/exports/{id}` until the status changes from `running`. When ready, open the returned `url` in the owner's signed-in browser. Each new detail request replaces the previous link. Quiet devices use `/v1/me/export` and `/v1/me/export/{id}` for the same jobs.
 
-The initial link redirects to `/exports/download` and sets a ten-minute browser cookie. Opening the link does not consume it. The owner confirms the download with a same-origin form containing a one-time value bound to the web session. Only the first successful POST can download the ZIP. Request a fresh link if the transfer is interrupted. Exclude paths under `/v1/exports/` from proxy logs.
+The initial link redirects to `/exports/download` and sets a ten-minute browser cookie. Opening the link does not consume it. If signed out, sign in as the owner in the same tab to return to the confirmation page. The owner confirms the download with a same-origin form containing a one-time value bound to the web session. Only the first successful POST can download the ZIP. Request a fresh link if the transfer is interrupted. Exclude paths under `/v1/exports/` from proxy logs.
 
 ## External authorization
 

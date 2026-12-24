@@ -2,11 +2,11 @@
 
 An open-source, self-hosted sync server for Quiet.md, built with Rust.
 
-The current build supports local and external accounts, device pairing, two-way library sync and live updates with Quiet 0.2.16. It targets Sync Protocol 4, object version 1 and library format 6. It also supports quotas, history, restore, trash, garbage collection, exports and account deletion. The web user interface is still under development.
+The current build supports local and external accounts, device pairing, two-way library sync and live updates with Quiet 0.2.16. It targets Sync Protocol 4, object version 1 and library format 6. It also supports quotas, history, restore, trash, garbage collection, exports and account deletion. The server includes a web account center in English and Simplified Chinese.
 
 ## Run locally
 
-Use the stable Rust toolchain. Run the following commands from the repository root.
+To build from source, install stable Rust, Node.js 24 or later and npm. Cargo builds the web app and embeds it in the binary. The first build may download npm packages. Running the binary requires no Node.js installation or separate web server. Run the following commands from the repository root.
 
 ```sh
 cp config.example.toml config.toml
@@ -14,6 +14,8 @@ cargo run --locked -- check-config
 cargo run --locked -- account create alice
 cargo run --locked -- serve
 ```
+
+Open [the account center](http://127.0.0.1:8080/) and sign in as `alice`. Choose **Devices → Pair Device** to connect Quiet. **Profile** and **Sign-In & Security** let you update your details and manage sign-in methods.
 
 `quiet-sync` defaults to `serve`. It locks the instance directory, applies embedded migrations and verifies object writes, reads and deletions before listening on `127.0.0.1:8080`. Stop it with Ctrl+C or SIGTERM. The lock file remains in place after shutdown and can be reused.
 
@@ -60,7 +62,7 @@ quiet-sync account bind "$USER_ID" work "$SUBJECT"
 
 An `auto_create` login with a new external identity creates a separate account even when its email matches an existing account. To keep an existing account, log in to it first and bind the new identity. Disabling an account at the provider does not revoke existing quiet-sync sessions. Use `account disable` for immediate local revocation.
 
-See the [authentication API](docs/authentication.md) to obtain a pairing link. Use it in Quiet's self-hosted server settings or pass it on standard input to `quiet sync connect -`. The CLI can then show the account and devices with `quiet sync status` and `quiet sync devices`.
+Copy the one-time link from **Devices → Pair Device** or obtain it through the [authentication API](docs/authentication.md). Use it in Quiet's self-hosted server settings or pass it on standard input to `quiet sync connect -`. The CLI can then show the account and devices with `quiet sync status` and `quiet sync devices`.
 
 ## Sync a library
 
@@ -88,6 +90,8 @@ Forward WebSocket upgrades and allow request bodies of at least 32 MiB + 64 KiB 
 Files up to 32 MiB use a single blob. Larger files use 8 MiB chunks up to the configured file limit of 1 GiB or less. The server limits expanded snapshot metadata to 64 MiB, including repeated subtrees and path prefixes. If configured, `limits.max_upload_per_hour` counts uploaded object bytes including duplicates in each UTC hour and survives restarts.
 
 ## Manage data
+
+In the account center, open **Storage** to check space usage and quota, move a library to the trash, restore it or delete it permanently. Open **Data & Privacy** to export active libraries as a ZIP file, optionally with history. Account deletion appears there when enabled by the operator.
 
 Use Quiet to inspect cloud space, restore an earlier file as a new edit or copy all active libraries into a local directory. The version number comes from the history listing.
 
@@ -133,9 +137,22 @@ Startup samples one confirmed object to detect an empty or incorrect mount. Pend
 ## Development
 
 ```sh
+npm ci --prefix web
+npm --prefix web run check
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+```
+
+Cargo reuses installed dependencies in `web/node_modules` when current. Otherwise it installs the locked dependencies in its own build directory. For live UI editing, set `server.public_url` to `http://127.0.0.1:5173`, keep `server.listen` at `127.0.0.1:8080`, start the server and run `npm --prefix web run dev -- --host 127.0.0.1 --strictPort`. Open the port 5173 URL so the browser origin matches the configuration.
+
+Run the browser tests against the embedded app. Each test launches a server with a temporary instance directory and a loopback port. Set `QUIET_SYNC_BIN` to test another binary or `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use an installed Chrome executable and skip the browser download.
+
+```sh
+cargo build --locked --bin quiet-sync
+cd web
+npx playwright install chromium
+npm run test:e2e
 ```
 
 The default tests use temporary SQLite files, local storage, loopback identity providers and a Unix socket on Unix. The [manual CI workflow](.github/workflows/ci.yml) also tests PostgreSQL and Moto's S3 API across all four backend combinations, including versioned object deletion. Run the optional tests only against fresh, disposable resources. Use separate databases for migration and authentication tests.

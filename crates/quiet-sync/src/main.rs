@@ -1,5 +1,6 @@
 mod admin;
 mod server;
+mod web;
 
 use std::{path::PathBuf, process::ExitCode};
 

@@ -155,7 +155,7 @@ async fn clear(
     let before = retention::cutoff(&body)?;
     let row = library::load(&s, &p.user_id, &id).await?;
     retention::prune(&s, &row, Policy::Manual(&p, before)).await?;
-    Ok(Json(space::summary(&s, &p.user_id).await?))
+    Ok(Json(space::summary(&s, &p).await?))
 }
 
 pub(super) async fn maintain(s: &SyncService, user: &str, time: i64) -> Result<()> {

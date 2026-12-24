@@ -186,6 +186,7 @@ async fn interrupted_export_keeps_its_roots_and_download_is_confirmed_once() -> 
     assert_eq!(request(&s, &stale, "", None).await.status(), 404);
     let open = request(&s, &fresh, "", None).await;
     assert_eq!(open.status(), 303);
+    assert_eq!(open.headers()[header::REFERRER_POLICY], "no-referrer");
     let url = "/exports/download";
     assert_eq!(open.headers()[header::LOCATION], url);
     let ticket = open.headers()[header::SET_COOKIE]
@@ -194,16 +195,22 @@ async fn interrupted_export_keeps_its_roots_and_download_is_confirmed_once() -> 
         .split(';')
         .next()
         .unwrap();
-    assert_eq!(request(&s, url, ticket, None).await.status(), 200);
+    let login = request(&s, url, ticket, None).await;
+    assert_eq!(login.status(), 303);
+    assert_eq!(login.headers()[header::LOCATION], "/?download=1");
     assert_eq!(
         request(&s, url, &format!("{other}; {ticket}"), None)
             .await
             .status(),
         404
     );
-    let cookies = format!("{session}; {ticket}");
+    let cookies = format!("{session}; {ticket}; quiet_language=zh");
     let page = request(&s, url, &cookies, None).await;
+    assert_eq!(page.headers()[header::REFERRER_POLICY], "same-origin");
+    assert_eq!(page.headers()[header::CACHE_CONTROL], "no-store");
     let html = String::from_utf8(to_bytes(page.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+    assert!(html.contains("下载 ZIP"));
+    assert!(!html.contains(&fresh));
     let csrf = html
         .split_once("value=\"")
         .unwrap()
@@ -211,6 +218,19 @@ async fn interrupted_export_keeps_its_roots_and_download_is_confirmed_once() -> 
         .split('"')
         .next()
         .unwrap();
+    let wrong_origin = Http::post(url)
+        .header(header::ORIGIN, "null")
+        .header(header::COOKIE, &cookies)
+        .body(Body::from(format!("csrf={csrf}")))
+        .unwrap();
+    assert_eq!(
+        s.routes().oneshot(wrong_origin).await.unwrap().status(),
+        403
+    );
+    assert_eq!(
+        request(&s, url, &cookies, Some("wrong")).await.status(),
+        403
+    );
     let (mut a, mut b) = tokio::join!(
         request(&s, url, &cookies, Some(csrf)),
         request(&s, url, &cookies, Some(csrf))

@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 use toasty::sql;
 use toasty_core::stmt::Value as Sql;
 
-use super::{Device, Error, Result, SyncService, gc};
+use super::{Device, Error, Result, SyncService, gc, library};
 use crate::{
-    auth::now,
+    auth::{Principal, now},
     db::models::{Library, User},
 };
 
@@ -22,17 +22,33 @@ pub(super) fn routes() -> Router<SyncService> {
     Router::new()
         .route("/v1/me/space", get(space))
         .route("/api/space", get(space))
+        .route("/api/space/overview", get(overview))
         .route("/v1/me/space/pending/clear", post(pending))
         .route("/v1/libraries/{id}/space/files", get(files))
 }
 
 async fn space(State(s): State<SyncService>, Device(p): Device) -> Result<Json<Value>> {
-    Ok(Json(summary(&s, &p.user_id).await?))
+    Ok(Json(summary(&s, &p).await?))
+}
+
+// Read the account center in one snapshot without scanning every file version.
+async fn overview(State(s): State<SyncService>, Device(p): Device) -> Result<Json<Value>> {
+    let (owner, active, trash) =
+        s.db.snapshot(async |tx| {
+            let owner = User::filter_by_user_id(&p.user_id).get(tx).await?;
+            let active = library::summaries(tx, &p.user_id, false).await?;
+            let trash = library::summaries(tx, &p.user_id, true).await?;
+            Ok((owner, active, trash))
+        })
+        .await?;
+    Ok(Json(
+        json!({"usage": s.auth.usage(&owner, &p)?, "active": active, "trash": trash}),
+    ))
 }
 
 async fn pending(State(s): State<SyncService>, Device(p): Device) -> Result<Json<Value>> {
     gc::collect(&s, &p.user_id, true, Some(&p)).await?;
-    Ok(Json(summary(&s, &p.user_id).await?))
+    Ok(Json(summary(&s, &p).await?))
 }
 
 #[derive(Default, Serialize)]
@@ -250,8 +266,8 @@ impl Folder {
     }
 }
 
-pub(super) async fn summary(s: &SyncService, user: &str) -> Result<Value> {
-    let (owner, folders) = load(s, user, "").await?;
+pub(super) async fn summary(s: &SyncService, viewer: &Principal) -> Result<Value> {
+    let (owner, folders) = load(s, &viewer.user_id, "").await?;
     let (mut libraries, mut deleted) = (vec![], vec![]);
     for folder in folders {
         if folder.library.deleted_at.is_some() {
@@ -260,7 +276,7 @@ pub(super) async fn summary(s: &SyncService, user: &str) -> Result<Value> {
             libraries.push(folder.summary())
         }
     }
-    Ok(json!({"usage":s.auth.usage(&owner)?,"libraries":libraries,"deleted":deleted}))
+    Ok(json!({"usage":s.auth.usage(&owner, viewer)?,"libraries":libraries,"deleted":deleted}))
 }
 
 #[derive(Default, Deserialize)]

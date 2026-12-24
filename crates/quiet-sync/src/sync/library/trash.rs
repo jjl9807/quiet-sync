@@ -102,7 +102,7 @@ pub(super) async fn purge(
 ) -> Result<Json<Value>> {
     let seen = owned(&s, &p, &id, true).await?;
     erase(&s, &seen, Some(&p), now()).await?;
-    Ok(Json(space::summary(&s, &p.user_id).await?))
+    Ok(Json(space::summary(&s, &p).await?))
 }
 
 pub(in crate::sync) async fn expire(s: &SyncService, seen: &Library, time: i64) -> Result<()> {

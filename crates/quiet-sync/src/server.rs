@@ -185,6 +185,7 @@ pub async fn run(config: Config) -> io::Result<()> {
     let auth = AuthService::new(backends.db.clone(), config.into());
     let sync = SyncService::new(auth.clone(), backends.store.clone(), stop.clone());
     let app = health_routes(backends)
+        .merge(crate::web::routes())
         .merge(auth::routes(auth.clone()))
         .merge(sync.routes());
     let commands = admin.serve(auth, sync.clone(), stop.clone());

@@ -64,21 +64,26 @@ async fn list(
     query: std::result::Result<Query<List>, QueryRejection>,
 ) -> Result<Json<Value>> {
     let Query(query) = query.map_err(|_| Error::Invalid)?;
+    let deleted = query.deleted.as_deref() == Some("1");
     let libraries =
-        s.db.read(async |conn| {
-            let f = Library::fields();
-            let owner = f.user_id().eq(&p.user_id);
-            let rows = if query.deleted.as_deref() == Some("1") {
-                Library::filter(owner.and(f.purge_at().gt(now()))).order_by(f.deleted_at().desc())
-            } else {
-                Library::filter(owner.and(f.deleted_at().is_none())).order_by(f.created_at().asc())
-            };
-            rows.exec(conn).await
-        })
-        .await?;
-    Ok(Json(
-        json!({"libraries": libraries.iter().map(summary).collect::<Vec<_>>()}),
-    ))
+        s.db.read(async |conn| summaries(conn, &p.user_id, deleted).await)
+            .await?;
+    Ok(Json(json!({"libraries": libraries})))
+}
+
+pub(super) async fn summaries(
+    tx: &mut dyn Executor,
+    user: &str,
+    deleted: bool,
+) -> toasty::Result<Vec<Value>> {
+    let f = Library::fields();
+    let owner = f.user_id().eq(user);
+    let rows = if deleted {
+        Library::filter(owner.and(f.purge_at().gt(now()))).order_by(f.deleted_at().desc())
+    } else {
+        Library::filter(owner.and(f.deleted_at().is_none())).order_by(f.created_at().asc())
+    };
+    Ok(rows.exec(tx).await?.iter().map(summary).collect())
 }
 
 async fn active(tx: &mut dyn Executor, user: &str, id: &str) -> toasty::Result<Option<Library>> {

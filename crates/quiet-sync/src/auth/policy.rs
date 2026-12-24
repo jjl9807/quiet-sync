@@ -217,7 +217,9 @@ pub(crate) async fn protect(
     };
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
     headers.append(VARY, HeaderValue::from_static("Origin"));
     if cors_allowed
         && allowed

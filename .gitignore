@@ -1,3 +1,6 @@
 /target/
 /config.toml
 /data/
+
+/web/node_modules/
+/web/dist/

@@ -26,8 +26,6 @@ pub(super) fn routes() -> Router<AuthService> {
         .route("/api/auth/reauth", post(reauth))
         .route("/api/auth/start/{provider}", post(start))
         .route("/auth/callback/{provider}", get(callback))
-        .route("/auth/complete", get(async || "Authentication complete."))
-        .route("/auth/failed", get(async || "Authentication failed."))
         .route("/api/account", get(account).patch(edit))
         .route("/api/account/password", post(change_password))
         .route("/api/account/identities", delete(unbind))
@@ -36,10 +34,6 @@ pub(super) fn routes() -> Router<AuthService> {
         .route("/api/devices", get(devices).delete(revoke_all))
         .route("/api/devices/{id}", delete(revoke_device))
         .route("/api/sessions/{id}", delete(revoke_session))
-        .route(
-            "/pair",
-            get(async || "Open the complete pairing link in Quiet."),
-        )
 }
 
 // Never echo JSON decoding diagnostics containing submitted credentials.

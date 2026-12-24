@@ -60,10 +60,13 @@ fn profile(user: &User) -> Value {
 const UNLIMITED: i64 = (1 << 53) - 1;
 
 impl AuthService {
-    pub(crate) fn usage(&self, user: &User) -> Result<Value> {
+    pub(crate) fn usage(&self, user: &User, viewer: &Principal) -> Result<Value> {
+        let quota = self
+            .effective_quota(user)?
+            .or((viewer.scope == "device").then_some(UNLIMITED));
         Ok(json!({
             "current": user.current_bytes, "history": user.used_bytes - user.current_bytes,
-            "quota": self.effective_quota(user)?.unwrap_or(UNLIMITED), "pending": user.pending_bytes,
+            "quota": quota, "pending": user.pending_bytes,
         }))
     }
 }
@@ -87,7 +90,7 @@ async fn me(State(service): State<AuthService>, Device(p): Device) -> Result<Jso
     let limits = &service.config.limits;
     Ok(Json(json!({
         "user": profile(&user), "sign_ins": [],
-        "usage": service.usage(&user)?,
+        "usage": service.usage(&user, &p)?,
         "limits": {
             "max_file_bytes": limits.max_file_size,
             "max_files_per_library": limits.max_files_per_library.unwrap_or(UNLIMITED),

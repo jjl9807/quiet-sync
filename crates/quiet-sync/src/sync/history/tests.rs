@@ -304,6 +304,22 @@ async fn thinning_rebuilds_multiple_gaps_and_protects_a_later_head() -> Result<(
 }
 
 #[tokio::test]
+async fn the_user_center_distinguishes_unlimited_quota_from_an_integer_limit() -> Result<()> {
+    let c = Client::new().await?;
+    assert_eq!(
+        c.get("/api/space").await["usage"].get("quota"),
+        Some(&Value::Null)
+    );
+    let marker = (1_i64 << 53) - 1;
+    assert_eq!(c.get("/v1/me/space").await["usage"]["quota"], marker);
+    for limit in [0, marker] {
+        c.s.auth.quota("owner", Some(&format!("{limit}B"))).await?;
+        assert_eq!(c.get("/api/space").await["usage"]["quota"], limit);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn trash_accounting_expiry_and_competing_restoration() -> Result<()> {
     let c = Client::new().await?;
     let l = c.create().await;
@@ -318,11 +334,22 @@ async fn trash_accounting_expiry_and_competing_restoration() -> Result<()> {
     };
     let bytes = current().await;
     assert!(bytes > 0);
+    let overview = c.get("/api/space/overview").await;
+    assert_eq!(overview["usage"]["current"], bytes);
+    assert_eq!(
+        overview["active"],
+        c.get("/api/libraries").await["libraries"]
+    );
+    assert_eq!(overview["trash"], json!([]));
     assert_eq!(c.request(Method::DELETE, &web, "").await.0, 200);
     assert_eq!(current().await, 0);
     assert_eq!(c.request(Method::GET, &l, "").await.0, 404);
     let deleted = c.get("/api/libraries?deleted=1").await;
     assert_eq!(deleted["libraries"][0]["head"], head);
+    let overview = c.get("/api/space/overview").await;
+    assert_eq!(overview["usage"]["current"], 0);
+    assert_eq!(overview["active"], json!([]));
+    assert_eq!(overview["trash"], deleted["libraries"]);
     let restored = c.post(&format!("{web}/undelete"), json!({}), 200).await;
     assert_eq!(restored["head"], head);
     assert_eq!(current().await, bytes);
@@ -335,6 +362,7 @@ async fn trash_accounting_expiry_and_competing_restoration() -> Result<()> {
         })
         .await?;
     c.post(&format!("{l}/undelete"), json!({}), 410).await;
+    assert_eq!(c.get("/api/space/overview").await["trash"], json!([]));
     maintain(&c.s, "owner", 11).await?;
     assert!(
         c.s.db
