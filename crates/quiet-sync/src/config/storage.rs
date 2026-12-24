@@ -11,6 +11,13 @@ pub struct Database {
     pub pool_size: usize,
 }
 
+impl Database {
+    pub(crate) fn valid_pool_size(size: usize) -> bool {
+        // The connection pool reserves its full slot array during initialization.
+        (1..=u16::MAX as usize).contains(&size)
+    }
+}
+
 #[derive(Debug)]
 pub enum DatabaseBackend {
     Sqlite { path: PathBuf },
@@ -75,14 +82,29 @@ pub(super) fn validate(
     let mut reserved = config_files.to_vec();
     reserved.push(&lock);
     let database = database.validate(data_dir)?;
+    let sqlite_paths;
     if let DatabaseBackend::Sqlite { path } = &database.backend {
-        if reserved.iter().any(|file| overlaps(file, path)) {
-            return Err(ConfigError::field(
-                "database.path",
-                "conflicts with the config file or instance lock",
-            ));
+        // SQLite appends these suffixes directly to the database filename.
+        sqlite_paths = ["", "-wal", "-shm", "-journal"].map(|suffix| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        });
+        for file in &sqlite_paths {
+            if reserved.iter().any(|other| overlaps(other, file)) {
+                return Err(ConfigError::field(
+                    "database.path",
+                    "database or journal conflicts with the config file or instance lock",
+                ));
+            }
+            if file.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
+                return Err(ConfigError::field(
+                    "database.path",
+                    "expected regular database and journal files",
+                ));
+            }
+            reserved.push(file);
         }
-        reserved.push(path);
     }
     let storage = storage.validate(data_dir)?;
     if let Storage::Fs { root } = &storage
@@ -116,8 +138,11 @@ fn service_url(raw: &str) -> Option<Url> {
 impl RawDatabase {
     fn validate(self, data_dir: &Path) -> Result<Database, ConfigError> {
         let pool_size = self.pool_size.unwrap_or(4);
-        if pool_size == 0 {
-            return Err(ConfigError::field("database.pool_size", "must be positive"));
+        if !Database::valid_pool_size(pool_size) {
+            return Err(ConfigError::field(
+                "database.pool_size",
+                "expected 1 to 65535",
+            ));
         }
         let backend = match self.backend.as_deref().unwrap_or("sqlite") {
             "sqlite" => {
@@ -134,9 +159,6 @@ impl RawDatabase {
                     return Err(invalid());
                 }
                 let path = resolve_path(data_dir, path, "database.path")?;
-                if path.exists() && !path.is_file() {
-                    return Err(invalid());
-                }
                 DatabaseBackend::Sqlite { path }
             }
             "postgresql" => {
@@ -334,11 +356,14 @@ mod tests {
             ("path = 'nested/../store/db'", ""),
             ("path = '../config.toml'", ""),
             ("path = 'quiet-sync.lock'", ""),
+            ("path = 'metadata'", "root = 'metadata-shm'"),
+            ("path = 'metadata'", "root = 'metadata-journal/objects'"),
             (POSTGRES, "root = 'quiet-sync.lock'"),
             (POSTGRES, "root = '..'"),
             ("path = ':memory:'", BUCKET),
             ("path = 'file:db?mode=memory'", ""),
             ("pool_size = 0", ""),
+            ("pool_size = 65536", ""),
             ("url = 'postgres://host/db'", ""),
             ("backend = 'postgresql'\npath = 'db'", ""),
             ("", "path_style = false"),
@@ -346,6 +371,19 @@ mod tests {
         ] {
             assert!(parse(db, store).is_err());
         }
+    }
+
+    #[test]
+    fn sqlite_cannot_use_the_config_file_as_its_wal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("meta-wal");
+        std::fs::write(
+            &file,
+            "server.public_url = 'http://localhost'\nserver.data_dir = '.'\ndatabase.path = 'meta'",
+        )
+        .unwrap();
+        let error = crate::config::Config::load(file).unwrap_err();
+        assert!(error.to_string().contains("database.path"));
     }
 
     #[cfg(unix)]

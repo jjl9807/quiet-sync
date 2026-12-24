@@ -30,6 +30,8 @@ enum Command {
     Serve,
     /// Validate configuration without creating files, taking the instance lock or contacting backends.
     CheckConfig,
+    /// Apply embedded metadata migrations while the server is stopped.
+    Migrate,
 }
 
 fn init_logging(settings: &Observability) {
@@ -66,14 +68,17 @@ fn main() -> ExitCode {
     if !config.auth.password.enabled && config.auth.password.allow_registration {
         warn!(target: "config_warning", "Ignoring auth.password.allow_registration because password login is disabled");
     }
-    match cli.command.unwrap_or(Command::Serve) {
-        Command::CheckConfig => println!("Configuration is valid."),
-        Command::Serve => {
-            if let Err(error) = server::run(config) {
-                error!(%error, "Server stopped with an error");
-                return ExitCode::FAILURE;
-            }
+    let result = match cli.command.unwrap_or(Command::Serve) {
+        Command::CheckConfig => {
+            println!("Configuration is valid.");
+            return ExitCode::SUCCESS;
         }
+        Command::Migrate => server::migrate(&config),
+        Command::Serve => server::run(config),
+    };
+    if let Err(error) = result {
+        error!(%error, "Command failed");
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }

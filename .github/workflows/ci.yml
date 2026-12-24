@@ -1,0 +1,69 @@
+name: CI
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: metadata
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo install s3s-fs --version '=0.17.0' --locked --features binary --debug
+      - name: Test PostgreSQL, S3 and backend combinations
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          PG_ORIGIN: postgresql://postgres:test@127.0.0.1:${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -euo pipefail
+          export QUIET_SYNC_TEST_POSTGRES="$PG_ORIGIN/metadata?sslmode=disable"
+          cargo test --locked --test database -- --ignored
+
+          root=$(mktemp -d)
+          mkdir -p "$root/buckets/quiet-sync"
+          s3s-fs --host 127.0.0.1 --port 9900 --access-key test --secret-key test "$root/buckets" &
+          pid=$!
+          trap 'kill "$pid"' EXIT
+          timeout 10 bash -c 'until (exec 3<>/dev/tcp/127.0.0.1/9900) 2>/dev/null; do sleep .1; done'
+          for db in sqlite postgres; do
+            for store in fs s3; do
+              name="${db}_${store}"
+              echo "Testing $name"
+              mkdir "$root/$name"
+              export QUIET_SYNC_TEST_CONFIG="$root/$name/config.toml"
+              echo 'server.public_url = "http://localhost"' > "$QUIET_SYNC_TEST_CONFIG"
+              if [[ "$db" == postgres ]]; then
+                docker exec "$PG_CONTAINER" createdb -U postgres "$name"
+                echo 'database.backend = "postgresql"' >> "$QUIET_SYNC_TEST_CONFIG"
+                echo "database.url = \"$PG_ORIGIN/$name?sslmode=disable\"" >> "$QUIET_SYNC_TEST_CONFIG"
+              fi
+              if [[ "$store" == s3 ]]; then
+                cat >> "$QUIET_SYNC_TEST_CONFIG" <<EOF
+          [storage]
+          backend = "s3"
+          endpoint = "http://127.0.0.1:9900"
+          region = "us-east-1"
+          bucket = "quiet-sync"
+          prefix = "$name/"
+          access_key_id = "test"
+          secret_access_key = "test"
+          EOF
+              fi
+              cargo test --locked --bin quiet-sync configured_backends_survive_restart -- --ignored
+            done
+          done
+          cargo test --locked --lib storage::tests::s3_round_trip -- --ignored --exact

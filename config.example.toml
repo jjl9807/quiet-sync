@@ -12,8 +12,9 @@ trusted_proxies = []
 
 [database]
 backend = "sqlite"
+# Maximum pooled connections, from 1 to 65535.
 pool_size = 4
-# Relative to server.data_dir. Keep this file outside the object store.
+# Relative to server.data_dir. Keep the database and its journal files outside the object store.
 path = "quiet-sync.sqlite3"
 # For PostgreSQL, replace backend and path with the following two settings.
 # backend = "postgresql"
@@ -23,7 +24,7 @@ path = "quiet-sync.sqlite3"
 backend = "fs"
 # Relative to server.data_dir.
 root = "store"
-# For S3, replace backend and root with the following settings.
+# For S3, replace backend and root with the following settings. Create the bucket first and dedicate a prefix to this instance.
 # backend = "s3"
 # endpoint = "https://s3.example.com"
 # region = "us-east-1"

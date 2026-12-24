@@ -149,11 +149,56 @@ fn configuration_checks_work_while_the_instance_lock_is_held() {
             .status
             .success()
     );
-    let duplicate = cli(dir.path()).output().unwrap();
-    assert!(!duplicate.status.success());
-    assert!(
-        String::from_utf8(duplicate.stderr)
-            .unwrap()
-            .contains("another instance")
-    );
+    for args in [vec![], vec!["migrate"]] {
+        let duplicate = cli(dir.path()).args(args).output().unwrap();
+        assert!(!duplicate.status.success());
+        assert!(
+            String::from_utf8(duplicate.stderr)
+                .unwrap()
+                .contains("another instance")
+        );
+        assert!(!data.join("quiet-sync.sqlite3").exists());
+    }
+}
+
+#[test]
+fn offline_migrations_are_repeatable_and_leave_the_object_store_untouched() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "server.public_url = 'http://localhost'\ndatabase.path = 'db/nested.sqlite3'",
+    )
+    .unwrap();
+    for expected in ["applied: 1, skipped: 0", "applied: 0, skipped: 1"] {
+        let result = cli(dir.path()).arg("migrate").output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8(result.stdout).unwrap().contains(expected));
+        assert!(dir.path().join("data/db/nested.sqlite3").is_file());
+        assert!(!dir.path().join("data/store").exists());
+    }
+}
+
+#[test]
+fn an_unreadable_database_stops_startup_before_storage_or_listeners() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.toml"),
+        "server.public_url = 'http://localhost'",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("data")).unwrap();
+    let db = dir.path().join("data/quiet-sync.sqlite3");
+    let contents = "private-secret".repeat(100);
+    fs::write(&db, &contents).unwrap();
+    for command in ["serve", "migrate"] {
+        let result = cli(dir.path()).arg(command).output().unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            error.contains("database") && !error.contains("private-secret"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&db).unwrap(), contents);
+        assert!(!dir.path().join("data/store").exists());
+    }
 }

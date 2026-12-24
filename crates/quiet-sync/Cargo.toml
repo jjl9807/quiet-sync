@@ -11,14 +11,19 @@ description = "A self-hosted sync server for Quiet.md"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4", features = ["derive"] }
 ipnet = "2"
+opendal = { version = "0.60", features = ["services-fs", "services-s3"] }
 serde = { version = "1", features = ["derive"] }
 serde_path_to_error = "0.1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+toasty = { version = "0.12", features = ["sqlite", "postgresql", "migration"] }
+toasty-core = "0.12"
+toasty-driver-sqlite = "0.12"
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 url = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 serde_json = "1"
